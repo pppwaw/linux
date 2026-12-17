@@ -350,8 +350,8 @@ static bool mpls_egress(struct sk_buff *skb, const struct mpls_path *path)
 }
 
 /* Only a successful handoff consumes the skb. */
-static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
-					      const struct mpls_path *path)
+enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
+				       const struct mpls_path *path)
 {
 	struct mpls_entry_decoded dec = path->dec;
 	struct net_device *out_dev = path->nh->nh_dev;
@@ -465,7 +465,6 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	struct mpls_route *rt;
 	struct mpls_path path;
 	struct mpls_dev *mdev;
-	unsigned int mtu;
 
 	/* Careful this entire function runs inside of an rcu critical section */
 
@@ -542,24 +541,22 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 
 	skb_forward_csum(skb);
 
-	/* Verify ttl is valid */
-	if (path.dec.ttl <= 1)
-		goto err;
-
-	/* Find the output device */
-	out_dev = nh->nh_dev;
-	if (!mpls_output_possible(out_dev))
-		goto tx_err;
-
-	/* Verify the destination can hold the packet */
-	new_header_size = mpls_nh_header_size(nh);
-	mtu = min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev));
-	if (mtu <= new_header_size || mpls_pkt_too_big(skb, mtu - new_header_size))
-		goto tx_err;
-
 	path.net = net;
 	path.rt = rt;
 	path.nh = nh;
+	out_dev = nh->nh_dev;
+	path.mtu = out_dev ? min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev)) : 0;
+	if (unlikely(path.dec.ttl <= 1)) {
+		mpls_time_exceeded(skb, &path, READ_ONCE(mdev->icmp));
+		goto err;
+	}
+	if (!mpls_output_possible(out_dev))
+		goto tx_err;
+
+	new_header_size = mpls_nh_header_size(nh);
+	if (path.mtu <= new_header_size || mpls_pkt_too_big(skb, path.mtu - new_header_size))
+		goto tx_err;
+
 	/* A loopback pop continues the same hop (RFC 3443, section 3.4). */
 	if (new_header_size || out_dev != net->loopback_dev)
 		path.dec.ttl--;
@@ -1534,6 +1531,9 @@ static const struct ctl_table mpls_dev_table[] = {
 		.proc_handler	= mpls_conf_proc,
 		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
 	},
+#if IS_ENABLED(CONFIG_INET)
+	MPLS_CONF(icmp, SYSCTL_ZERO, SYSCTL_TWO),
+#endif
 	MPLS_CONF(ecn, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(use_dscp, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(tc_map, SYSCTL_ZERO, &tc_max),

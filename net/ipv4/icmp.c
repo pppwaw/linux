@@ -274,6 +274,44 @@ void icmp_global_consume(struct net *net)
 		atomic_sub(credits, &net->ipv4.icmp_global_credit);
 }
 
+#if IS_ENABLED(CONFIG_MPLS_ROUTING)
+/* The caller holds RCU and has validated the network header. */
+bool icmp_ratelimit_skb(const struct sk_buff *skb)
+{
+	struct net *net = dev_net_rcu(skb->dev);
+	struct inet_peer *peer = NULL;
+	int delay;
+
+	if (!icmp_global_allow(net))
+		return false;
+
+	switch (skb->protocol) {
+	case htons(ETH_P_IP):
+		delay = READ_ONCE(net->ipv4.sysctl_icmp_ratelimit);
+		if (!delay)
+			break;
+		peer = inet_getpeer_v4(net->ipv4.peers, ip_hdr(skb)->saddr,
+				       l3mdev_master_ifindex_rcu(skb->dev));
+		break;
+#if IS_ENABLED(CONFIG_IPV6)
+	case htons(ETH_P_IPV6):
+		delay = READ_ONCE(net->ipv6.sysctl.icmpv6_time);
+		if (!delay)
+			break;
+		peer = inet_getpeer_v6(net->ipv6.peers, &ipv6_hdr(skb)->saddr);
+		break;
+#endif
+	default:
+		return false;
+	}
+	if (delay && !inet_peer_xrlim_allow(peer, delay))
+		return false;
+	icmp_global_consume(net);
+	return true;
+}
+EXPORT_SYMBOL_GPL(icmp_ratelimit_skb);
+#endif
+
 static bool icmpv4_mask_allow(struct net *net, int type, int code)
 {
 	if (type > NR_ICMP_TYPES)

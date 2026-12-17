@@ -159,3 +159,23 @@ conf/<interface>/ecn - BOOL
 
 	Disabled by default. Enable only when all egress routers handle
 	ECN and the entire domain agrees on the marking convention.
+
+conf/<interface>/icmp - INTEGER
+	Control Time Exceeded for a top label TTL of 0 or 1 on IP traffic.
+	Requires IPv4 networking. IPv6 replies also require IPv6 support.
+
+	* 0 - drop silently (default)
+	* 1 - route the error to the source within the input VRF
+	* 2 - send the error towards the LSP egress using the selected
+	  nexthop and outgoing labels with a fresh TTL of 64. The egress
+	  must be able to route it back to the source.
+
+	Enable only on trusted IP-over-MPLS inputs. Nested labels cannot
+	identify arbitrary payloads. The router checks at most 30 labels,
+	validates the IP header and suppresses replies to non-initial
+	fragments and ICMP errors. A suitable source address is required.
+	There is no fallback between modes. Mode 2 bypasses local IP
+	OUTPUT filtering. Spoofed sources can cause reflection.
+
+	The namespace ICMP budget and peer limits apply. For GSO traffic
+	load mpls_gso so a wire segment can supply the quote.

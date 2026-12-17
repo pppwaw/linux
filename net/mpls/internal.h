@@ -22,6 +22,7 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
+	int				icmp;
 	int				ecn;
 	int				use_dscp;
 	int				tc_map[8];
@@ -172,6 +173,7 @@ struct mpls_path {
 	const struct mpls_route *rt;
 	const struct mpls_nh *nh;
 	struct mpls_entry_decoded dec;
+	unsigned int mtu;
 	u32 entropy;
 	u8 pop_bytes;
 	s8 dscp;
@@ -220,6 +222,16 @@ static inline struct mpls_dev *mpls_dev_get(const struct net *net,
 {
 	return mpls_dereference(net, dev->mpls_ptr);
 }
+
+enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
+				       const struct mpls_path *path);
+#if IS_ENABLED(CONFIG_INET)
+void mpls_time_exceeded(struct sk_buff *skb, struct mpls_path *path, int mode);
+#else
+static inline void mpls_time_exceeded(struct sk_buff *skb, struct mpls_path *path, int mode)
+{
+}
+#endif
 
 u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev *mdev,
 		  struct mpls_entry_decoded top);
