@@ -553,8 +553,8 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 
 	/* Verify the destination can hold the packet */
 	new_header_size = mpls_nh_header_size(nh);
-	mtu = mpls_dev_mtu(out_dev);
-	if (mpls_pkt_too_big(skb, mtu - new_header_size))
+	mtu = min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev));
+	if (mtu <= new_header_size || mpls_pkt_too_big(skb, mtu - new_header_size))
 		goto tx_err;
 
 	path.net = net;
@@ -590,12 +590,14 @@ static struct packet_type mpls_packet_type __read_mostly = {
 static const struct nla_policy rtm_mpls_policy[RTA_MAX+1] = {
 	[RTA_DST]		= { .type = NLA_U32 },
 	[RTA_OIF]		= { .type = NLA_U32 },
+	[RTA_METRICS]		= { .type = NLA_NESTED },
 	[RTA_TTL_PROPAGATE]	= { .type = NLA_U8 },
 };
 
 struct mpls_route_config {
 	u32			rc_protocol;
 	u32			rc_ifindex;
+	u32			rc_mtu;
 	u8			rc_via_table;
 	u8			rc_via_alen;
 	u8			rc_via[MAX_VIA_ALEN];
@@ -1147,6 +1149,7 @@ static int mpls_route_add(struct mpls_route_config *cfg,
 	rt->rt_protocol = cfg->rc_protocol;
 	rt->rt_payload_type = cfg->rc_payload_type;
 	rt->rt_ttl_propagate = cfg->rc_ttl_propagate;
+	rt->rt_mtu = cfg->rc_mtu;
 
 	if (cfg->rc_mp)
 		err = mpls_nh_build_multi(cfg, rt, max_labels, extack);
@@ -2053,6 +2056,22 @@ static int rtm_to_route_config(struct sk_buff *skb,
 		case RTA_OIF:
 			cfg->rc_ifindex = nla_get_u32(nla);
 			break;
+		case RTA_METRICS: {
+			struct nlattr *metric = nla_data(nla);
+
+			if (nla_len(nla) != nla_total_size(sizeof(u32)) ||
+			    metric->nla_len != nla_attr_size(sizeof(u32)) ||
+			    metric->nla_type != RTAX_MTU) {
+				NL_SET_ERR_MSG_ATTR(extack, nla, "Expected only RTAX_MTU");
+				goto errout;
+			}
+			cfg->rc_mtu = nla_get_u32(metric);
+			if (cfg->rc_mtu < IPV4_MIN_MTU || cfg->rc_mtu > IP_MAX_MTU) {
+				NL_SET_ERR_MSG_ATTR(extack, metric, "Invalid MPLS MTU");
+				goto errout;
+			}
+			break;
+		}
 		case RTA_NEWDST:
 			if (nla_get_labels(nla, MAX_NEW_LABELS,
 					   &cfg->rc_output_labels,
@@ -2163,6 +2182,13 @@ out:
 	return err;
 }
 
+static int mpls_put_mtu(struct sk_buff *skb, const struct mpls_route *rt)
+{
+	u32 metrics[RTAX_MAX] = { [RTAX_MTU - 1] = rt->rt_mtu };
+
+	return rt->rt_mtu ? rtnetlink_put_metrics(skb, metrics) : 0;
+}
+
 static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
 			   u32 label, struct mpls_route *rt, int flags)
 {
@@ -2185,7 +2211,8 @@ static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
 	rtm->rtm_type = RTN_UNICAST;
 	rtm->rtm_flags = 0;
 
-	if (nla_put_labels(skb, RTA_DST, 1, &label))
+	if (nla_put_labels(skb, RTA_DST, 1, &label) ||
+	    mpls_put_mtu(skb, rt) < 0)
 		goto nla_put_failure;
 
 	if (rt->rt_ttl_propagate != MPLS_TTL_PROP_DEFAULT) {
@@ -2425,6 +2452,9 @@ static inline size_t lfib_nlmsg_size(struct mpls_route *rt)
 		NLMSG_ALIGN(sizeof(struct rtmsg))
 		+ nla_total_size(4)			/* RTA_DST */
 		+ nla_total_size(1);			/* RTA_TTL_PROPAGATE */
+
+	if (rt->rt_mtu)
+		payload += nla_total_size(nla_total_size(sizeof(u32)));
 
 	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_hops) {
 		struct mpls_nh *nh = rt->rt_nh;
@@ -2678,7 +2708,8 @@ static int mpls_getroute(struct sk_buff *in_skb, struct nlmsghdr *in_nlh,
 	r->rtm_protocol = rt->rt_protocol;
 	r->rtm_flags	= 0;
 
-	if (nla_put_labels(skb, RTA_DST, 1, &in_label))
+	if (nla_put_labels(skb, RTA_DST, 1, &in_label) ||
+	    mpls_put_mtu(skb, rt) < 0)
 		goto nla_put_failure;
 
 	if (nh->nh_labels &&

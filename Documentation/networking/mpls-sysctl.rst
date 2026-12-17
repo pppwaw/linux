@@ -18,6 +18,20 @@ The router divides the hash space among usable nexthops. Equal weights
 keep the original modulo selection. Changes to membership or weights may
 move flows. Weights do not guarantee a particular byte rate.
 
+Route MTU
+=========
+
+AF_MPLS accepts a single RTAX_MTU metric from 68 to 65535 bytes::
+
+    ip -f mpls route add 100 as 200/300 via inet 192.0.2.1 dev eth0 mtu 1320
+
+The smaller of this limit and the device MTU bounds the entire outgoing
+MPLS packet. Each new or retained label leaves four fewer bytes for IP.
+For example, the two new labels and one retained label above leave 1308
+bytes for IP if the device MTU is at least 1320. Allow at least 1280
+bytes plus all outgoing labels for IPv6. With no route metric the
+device MTU applies.
+
 Entropy labels
 ==============
 

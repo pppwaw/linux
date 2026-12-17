@@ -163,6 +163,7 @@ struct mpls_route { /* next hop label forwarding entry */
 	u8			rt_nh_size;
 	u8			rt_via_offset;
 	bool			rt_has_eli;
+	u32			rt_mtu;
 	struct mpls_nh		rt_nh[];
 };
 
