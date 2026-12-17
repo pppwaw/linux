@@ -65,6 +65,7 @@ TEST_PROGS := \
 	link_netns.py \
 	lwt_dst_cache_ref_loop.sh \
 	macvlan_mcast_shared_mac.sh \
+	mpls_forwarding.sh \
 	msg_zerocopy.sh \
 	nat6to4.sh \
 	ndisc_unsolicited_na_test.sh \
@@ -214,6 +215,7 @@ TEST_FILES := \
 	fcnal-test.sh \
 	in_netns.sh \
 	lib.sh \
+	mpls_packets.py \
 	settings \
 # end of TEST_FILES
 
