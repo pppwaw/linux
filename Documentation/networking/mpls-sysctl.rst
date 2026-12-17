@@ -114,3 +114,25 @@ conf/<interface>/accept_eli - BOOL
 	locally. Enable only on an egress advertising entropy support
 	and implicit NULL. Disabled by default. Independently, PHP removes
 	an ELI/EL pair exposed by its own pop after nexthop selection.
+
+conf/<interface>/tc_map - list of 8 INTEGERs
+	Map incoming Traffic Class (TC) values 0 through 7 to the TC of
+	each newly written label. Default to eight zeros. RFC 3270 sections
+	3.2.1 and 3.4.1 recommend the Default PHB without a configured
+	mapping. Linux keeps its existing outgoing codepoint of zero.
+	To preserve TC within a domain using consistent markings, set
+	this map to ``0 1 2 3 4 5 6 7``. Queue selection and scheduling
+	remain separate traffic control decisions.
+
+conf/<interface>/use_dscp - BOOL
+	Use the IP DSCP for swap and push when the input carries IP.
+	Fall back to tc_map if no IP header is available. Disabled by
+	default. This setting is independent of ECMP payload inspection.
+
+conf/<interface>/dscp_to_tc - list of 64 INTEGERs
+	Map each DSCP to a TC from 0 to 7 for use_dscp. By default the
+	three most significant DSCP bits supply the TC.
+
+conf/<interface>/tc_to_dscp - list of 8 INTEGERs
+	Map incoming TC to a DSCP from 0 to 63 on IP pop, preserving ECN.
+	The value -1 preserves the IP DSCP (default for all entries).

@@ -22,6 +22,10 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
+	int				use_dscp;
+	int				tc_map[8];
+	int				dscp_to_tc[64];
+	int				tc_to_dscp[8];
 	int				accept_eli;
 	int				auto_entropy;
 	int				multipath_label_only;
@@ -168,6 +172,7 @@ struct mpls_path {
 	struct mpls_entry_decoded dec;
 	u32 entropy;
 	u8 pop_bytes;
+	s8 dscp;
 };
 
 #define for_nexthops(rt) {						\
@@ -213,6 +218,8 @@ static inline struct mpls_dev *mpls_dev_get(const struct net *net,
 	return mpls_dereference(net, dev->mpls_ptr);
 }
 
+u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev *mdev,
+		  struct mpls_entry_decoded top);
 u32 mpls_flow_hash(const struct sk_buff *skb, unsigned int offset,
 		   u32 fallback, int policy);
 int nla_put_labels(struct sk_buff *skb, int attrtype,  u8 labels,

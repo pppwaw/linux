@@ -69,3 +69,26 @@ u32 mpls_flow_hash(const struct sk_buff *skb, unsigned int offset,
 	}
 	return fib_multipath_hash_from_keys(dev_net_rcu(skb->dev), &hash_keys);
 }
+
+u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev *mdev,
+		  struct mpls_entry_decoded top)
+{
+	struct mpls_entry_decoded dec = top;
+	unsigned int off = MPLS_HLEN;
+	u8 dscp;
+
+	if (READ_ONCE(mdev->use_dscp)) {
+		while (!dec.bos && off < MAX_NEW_LABELS * MPLS_HLEN) {
+			struct mpls_shim_hdr shim, *hdr;
+
+			hdr = skb_header_pointer(skb, off, sizeof(shim), &shim);
+			if (!hdr)
+				break;
+			dec = mpls_entry_decode(hdr);
+			off += MPLS_HLEN;
+		}
+		if (dec.bos && mpls_inner_ip(skb, off, &dscp))
+			return READ_ONCE(mdev->dscp_to_tc[dscp]);
+	}
+	return READ_ONCE(mdev->tc_map[top.tc]);
+}

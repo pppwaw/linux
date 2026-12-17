@@ -24,6 +24,7 @@
 #if IS_ENABLED(CONFIG_IPV6)
 #include <net/ipv6.h>
 #endif
+#include <net/inet_ecn.h>
 #include <net/rtnh.h>
 #include "internal.h"
 
@@ -326,6 +327,8 @@ static bool mpls_egress(struct sk_buff *skb, const struct mpls_path *path)
 		if (iph->ihl < 5 || iph->ihl * 4 > skb->len)
 			return false;
 		skb->protocol = htons(ETH_P_IP);
+		if (path->dscp >= 0)
+			ipv4_change_dsfield(iph, INET_ECN_MASK, path->dscp << 2);
 		if (mpls_propagate_ttl(path)) {
 			csum_replace2(&iph->check, htons(iph->ttl << 8),
 				      htons(path->dec.ttl << 8));
@@ -336,6 +339,8 @@ static bool mpls_egress(struct sk_buff *skb, const struct mpls_path *path)
 		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
 			return false;
 		skb->protocol = htons(ETH_P_IPV6);
+		if (path->dscp >= 0)
+			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK, path->dscp << 2);
 		if (mpls_propagate_ttl(path))
 			ipv6_hdr(skb)->hop_limit = path->dec.ttl;
 		return true;
@@ -400,7 +405,7 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 				if (path->entropy)
 					label = path->entropy;
 			}
-			hdr[i] = mpls_entry_encode(label, ttl, 0, bos);
+			hdr[i] = mpls_entry_encode(label, ttl, dec.tc, bos);
 			bos = false;
 		}
 	}
@@ -498,6 +503,10 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	nh = mpls_select_multipath(rt, skb, mdev);
 	if (!nh)
 		goto err;
+
+	path.dscp = READ_ONCE(mdev->tc_to_dscp[path.dec.tc]);
+	if (nh->nh_labels)
+		path.dec.tc = mpls_output_tc(skb, mdev, path.dec);
 
 	path.entropy = 0;
 	if (rt->rt_has_eli && READ_ONCE(mdev->auto_entropy)) {
@@ -1490,6 +1499,9 @@ static int mpls_conf_proc(const struct ctl_table *ctl, int write,
 	return ret;
 }
 
+static int tc_max = 7;
+static int dscp_max = 63;
+
 #define MPLS_CONF(field, lo, hi) {				\
 	.procname	= #field,				\
 	.data		= MPLS_PERDEV_SYSCTL_OFFSET(field),	\
@@ -1508,6 +1520,10 @@ static const struct ctl_table mpls_dev_table[] = {
 		.proc_handler	= mpls_conf_proc,
 		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
 	},
+	MPLS_CONF(use_dscp, SYSCTL_ZERO, SYSCTL_ONE),
+	MPLS_CONF(tc_map, SYSCTL_ZERO, &tc_max),
+	MPLS_CONF(dscp_to_tc, SYSCTL_ZERO, &tc_max),
+	MPLS_CONF(tc_to_dscp, SYSCTL_NEG_ONE, &dscp_max),
 	MPLS_CONF(accept_eli, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(auto_entropy, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(multipath_label_only, SYSCTL_ZERO, SYSCTL_ONE),
@@ -1591,6 +1607,10 @@ static struct mpls_dev *mpls_add_dev(struct net_device *dev)
 		u64_stats_init(&mpls_stats->syncp);
 	}
 
+	for (i = 0; i < ARRAY_SIZE(mdev->tc_to_dscp); i++)
+		mdev->tc_to_dscp[i] = -1;
+	for (i = 0; i < ARRAY_SIZE(mdev->dscp_to_tc); i++)
+		mdev->dscp_to_tc[i] = i >> 3;
 	mdev->multipath_label_only = 1;
 	mdev->dev = dev;
 
