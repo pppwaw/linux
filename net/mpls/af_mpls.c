@@ -251,45 +251,46 @@ static struct mpls_nh *mpls_get_nexthop(struct mpls_route *rt, u8 index)
 	return (struct mpls_nh *)((u8 *)rt->rt_nh + index * rt->rt_nh_size);
 }
 
-/* number of alive nexthops (rt->rt_nhn_alive) and the flags for
- * a next hop (nh->nh_flags) are modified by netdev event handlers.
- * Since those fields can change at any moment, use READ_ONCE to
- * access both.
- */
+static unsigned int mpls_nh_weight(const struct mpls_route *rt,
+				   const struct mpls_nh *nh)
+{
+	return rt->rt_weighted ? nh->nh_hops + 1 : 1;
+}
+
 static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
 						   struct sk_buff *skb)
 {
-	u32 hash = 0;
-	int nh_index = 0;
-	int n = 0;
-	u8 alive;
+	int nh_index;
+	u16 total;
+	u32 hash;
 
-	/* No need to look further into packet if there's only
-	 * one path
-	 */
 	if (rt->rt_nhn == 1)
 		return rt->rt_nh;
 
-	alive = READ_ONCE(rt->rt_nhn_alive);
-	if (alive == 0)
+	total = READ_ONCE(rt->rt_nh_sum);
+	if (!total)
 		return NULL;
 
 	hash = mpls_multipath_hash(rt, skb);
-	nh_index = hash % alive;
-	if (alive == rt->rt_nhn)
-		goto out;
-	for_nexthops(rt) {
-		unsigned int nh_flags = READ_ONCE(nh->nh_flags);
+	if (!rt->rt_weighted) {
+		nh_index = hash % total;
+		if (total == rt->rt_nhn)
+			return mpls_get_nexthop(rt, nh_index);
+	} else {
+		/* Match the midpoint rounding of the IP FIB's 31-bit hash. */
+		nh_index = reciprocal_scale(hash | 1, total);
+	}
 
-		if (nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
+	for_nexthops(rt) {
+		if (READ_ONCE(nh->nh_flags) & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
 			continue;
-		if (n == nh_index)
+		nh_index -= mpls_nh_weight(rt, nh);
+		if (nh_index < 0)
 			return nh;
-		n++;
 	} endfor_nexthops(rt);
 
-out:
-	return mpls_get_nexthop(rt, nh_index);
+	/* A concurrent link change may have invalidated the range. */
+	return NULL;
 }
 
 static bool mpls_egress(struct net *net, struct mpls_route *rt,
@@ -548,7 +549,7 @@ static struct mpls_route *mpls_rt_alloc(u8 num_nh, u8 max_alen, u8 max_labels)
 		return ERR_PTR(-ENOMEM);
 
 	rt->rt_nhn = num_nh;
-	rt->rt_nhn_alive = num_nh;
+	rt->rt_nh_sum = num_nh;
 	rt->rt_nh_size = nh_size;
 	rt->rt_via_offset = MPLS_NH_VIA_OFF(max_labels);
 
@@ -823,7 +824,7 @@ static int mpls_nh_build_from_cfg(struct mpls_route_config *cfg,
 		goto errout;
 
 	if (nh->nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
-		rt->rt_nhn_alive--;
+		rt->rt_nh_sum = 0;
 
 	return 0;
 
@@ -923,6 +924,7 @@ static int mpls_nh_build_multi(struct mpls_route_config *cfg,
 	struct rtnexthop *rtnh = cfg->rc_mp;
 	struct nlattr *nla_via, *nla_newdst;
 	int remaining = cfg->rc_mp_len;
+	u16 weight = 0;
 	int err = 0;
 	u8 nhs = 0;
 
@@ -936,11 +938,11 @@ static int mpls_nh_build_multi(struct mpls_route_config *cfg,
 		if (!rtnh_ok(rtnh, remaining))
 			goto errout;
 
-		/* neither weighted multipath nor any flags
-		 * are supported
-		 */
-		if (rtnh->rtnh_hops || rtnh->rtnh_flags)
+		if (rtnh->rtnh_flags)
 			goto errout;
+		nh->nh_hops = rtnh->rtnh_hops;
+		if (nh->nh_hops != rt->rt_nh->nh_hops)
+			rt->rt_weighted = true;
 
 		attrlen = rtnh_attrlen(rtnh);
 		if (attrlen > 0) {
@@ -957,12 +959,17 @@ static int mpls_nh_build_multi(struct mpls_route_config *cfg,
 			goto errout;
 
 		if (nh->nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
-			rt->rt_nhn_alive--;
+			rt->rt_nh_sum--;
+		else
+			weight += nh->nh_hops + 1;
 
 		rtnh = rtnh_next(rtnh, &remaining);
 		nhs++;
 	} endfor_nexthops(rt);
 
+	/* At most 255 nexthops of weight 256 fit in a u16. */
+	if (rt->rt_weighted)
+		rt->rt_nh_sum = weight;
 	rt->rt_nhn = nhs;
 
 	return 0;
@@ -1533,7 +1540,7 @@ static int mpls_ifdown(struct net_device *dev, int event)
 	for (index = 0; index < net->mpls.platform_labels; index++) {
 		struct mpls_route *rt;
 		bool nh_del = false;
-		u8 alive = 0;
+		u16 total = 0;
 
 		rt = mpls_route_input(net, index);
 		if (!rt)
@@ -1592,10 +1599,10 @@ static int mpls_ifdown(struct net_device *dev, int event)
 				WRITE_ONCE(nh->nh_flags, nh_flags);
 next:
 			if (!(nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN)))
-				alive++;
+				total += mpls_nh_weight(rt, nh);
 		} endfor_nexthops(rt);
 
-		WRITE_ONCE(rt->rt_nhn_alive, alive);
+		WRITE_ONCE(rt->rt_nh_sum, total);
 
 		if (nh_del)
 			mpls_route_update(net, index, rt, NULL);
@@ -1608,31 +1615,27 @@ static void mpls_ifup(struct net_device *dev, unsigned int flags)
 {
 	struct net *net = dev_net(dev);
 	unsigned int index;
-	u8 alive;
 
 	for (index = 0; index < net->mpls.platform_labels; index++) {
 		struct mpls_route *rt;
+		u16 total = 0;
 
 		rt = mpls_route_input(net, index);
 		if (!rt)
 			continue;
 
-		alive = 0;
 		change_nexthops(rt) {
 			unsigned int nh_flags = nh->nh_flags;
 
-			if (!(nh_flags & flags)) {
-				alive++;
-				continue;
+			if (nh->nh_dev == dev && (nh_flags & flags)) {
+				nh_flags &= ~flags;
+				WRITE_ONCE(nh->nh_flags, nh_flags);
 			}
-			if (nh->nh_dev != dev)
-				continue;
-			alive++;
-			nh_flags &= ~flags;
-			WRITE_ONCE(nh->nh_flags, nh_flags);
+			if (!(nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN)))
+				total += mpls_nh_weight(rt, nh);
 		} endfor_nexthops(rt);
 
-		WRITE_ONCE(rt->rt_nhn_alive, alive);
+		WRITE_ONCE(rt->rt_nh_sum, total);
 	}
 }
 
@@ -2068,7 +2071,7 @@ static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
 			       ttl_propagate))
 			goto nla_put_failure;
 	}
-	if (rt->rt_nhn == 1) {
+	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_hops) {
 		const struct mpls_nh *nh = rt->rt_nh;
 
 		if (nh->nh_labels &&
@@ -2106,6 +2109,8 @@ static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
 				goto nla_put_failure;
 
 			rtnh->rtnh_ifindex = dev->ifindex;
+			rtnh->rtnh_flags = 0;
+			rtnh->rtnh_hops = nh->nh_hops;
 			if (nh->nh_flags & RTNH_F_LINKDOWN) {
 				rtnh->rtnh_flags |= RTNH_F_LINKDOWN;
 				linkdown++;
@@ -2296,7 +2301,7 @@ static inline size_t lfib_nlmsg_size(struct mpls_route *rt)
 		+ nla_total_size(4)			/* RTA_DST */
 		+ nla_total_size(1);			/* RTA_TTL_PROPAGATE */
 
-	if (rt->rt_nhn == 1) {
+	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_hops) {
 		struct mpls_nh *nh = rt->rt_nh;
 
 		if (nh->nh_dev)

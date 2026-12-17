@@ -1,8 +1,22 @@
 .. SPDX-License-Identifier: GPL-2.0
 
-====================
-MPLS Sysfs variables
-====================
+=================================
+MPLS routing and sysctl variables
+=================================
+
+Multipath routes
+================
+
+Each AF_MPLS nexthop accepts a weight from 1 to 256, encoded as
+``rtnh_hops + 1``. For example, to send about three quarters of the flows
+towards the second nexthop::
+
+    ip -f mpls route add 107 nexthop as 210 via inet 192.0.2.1 dev eth0 weight 1 \
+        nexthop as 211 via inet 192.0.2.2 dev eth1 weight 3
+
+The router divides the hash space among usable nexthops. Equal weights
+keep the original modulo selection. Changes to membership or weights may
+move flows. Weights do not guarantee a particular byte rate.
 
 /proc/sys/net/mpls/* Variables:
 ===============================

@@ -97,7 +97,7 @@ struct mpls_nh { /* next hop label forwarding entry */
 	u8			nh_labels;
 	u8			nh_via_alen;
 	u8			nh_via_table;
-	u8			nh_reserved1;
+	u8			nh_hops;	/* rtnh_hops encodes weight - 1 */
 
 	u32			nh_label[];
 };
@@ -148,13 +148,11 @@ struct mpls_route { /* next hop label forwarding entry */
 	u8			rt_max_alen;
 	u8			rt_ttl_propagate;
 	u8			rt_nhn;
-	/* rt_nhn_alive is accessed under RCU in the packet path; it
-	 * is modified handling netdev events with rtnl lock held
-	 */
-	u8			rt_nhn_alive;
+	bool			rt_weighted;
+	/* Sum of live weights, updated by netdevice events. */
+	u16			rt_nh_sum;
 	u8			rt_nh_size;
 	u8			rt_via_offset;
-	u8			rt_reserved1;
 	struct mpls_nh		rt_nh[];
 };
 
