@@ -158,6 +158,13 @@ struct mpls_route { /* next hop label forwarding entry */
 	struct mpls_nh		rt_nh[];
 };
 
+struct mpls_path {
+	struct net *net;
+	struct mpls_route *rt;
+	const struct mpls_nh *nh;
+	struct mpls_entry_decoded dec;
+};
+
 #define for_nexthops(rt) {						\
 	int nhsel; const struct mpls_nh *nh;				\
 	for (nhsel = 0, nh = (rt)->rt_nh;				\

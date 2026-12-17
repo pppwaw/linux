@@ -372,21 +372,80 @@ static bool mpls_egress(struct net *net, struct mpls_route *rt,
 	return success;
 }
 
+/* Only a successful handoff consumes the skb. */
+static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
+					      const struct mpls_path *path)
+{
+	struct mpls_entry_decoded dec = path->dec;
+	struct net_device *out_dev = path->nh->nh_dev;
+	const struct mpls_nh *nh = path->nh;
+	struct mpls_route *rt = path->rt;
+	unsigned int new_header_size;
+	struct mpls_shim_hdr *hdr;
+	unsigned int hh_len;
+	int err;
+
+	new_header_size = mpls_nh_header_size(nh);
+	hh_len = LL_RESERVED_SPACE(out_dev);
+	if (!out_dev->header_ops)
+		hh_len = 0;
+
+	/* Ensure there is enough space for the headers in the skb */
+	if (skb_cow(skb, hh_len + new_header_size))
+		return SKB_DROP_REASON_NOMEM;
+
+	skb->dev = out_dev;
+	skb->protocol = htons(ETH_P_MPLS_UC);
+
+	if (unlikely(!new_header_size && dec.bos)) {
+		/* Penultimate hop popping */
+		if (!mpls_egress(path->net, rt, skb, dec))
+			return SKB_DROP_REASON_INVALID_PROTO;
+	} else {
+		bool bos;
+		int i;
+
+		skb_push(skb, new_header_size);
+		skb_reset_network_header(skb);
+		/* Push the new labels */
+		hdr = mpls_hdr(skb);
+		bos = dec.bos;
+		for (i = nh->nh_labels - 1; i >= 0; i--) {
+			hdr[i] = mpls_entry_encode(nh->nh_label[i],
+						   dec.ttl, 0, bos);
+			bos = false;
+		}
+	}
+
+	mpls_stats_inc_outucastpkts(path->net, out_dev, skb);
+
+	/* If via wasn't specified then send out using device address */
+	if (nh->nh_via_table == MPLS_NEIGH_TABLE_UNSPEC)
+		err = neigh_xmit(NEIGH_LINK_TABLE, out_dev,
+				 out_dev->dev_addr, skb);
+	else
+		err = neigh_xmit(nh->nh_via_table, out_dev,
+				 mpls_nh_via(rt, nh), skb);
+	if (err)
+		net_dbg_ratelimited("%s: packet transmission failed: %d\n",
+				    __func__, err);
+	return SKB_NOT_DROPPED_YET;
+}
+
 static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 			struct packet_type *pt, struct net_device *orig_dev)
 {
 	struct net *net = dev_net_rcu(dev);
+	unsigned int new_header_size;
+	enum skb_drop_reason reason;
+	struct net_device *out_dev;
 	struct mpls_shim_hdr *hdr;
 	const struct mpls_nh *nh;
-	struct mpls_route *rt;
-	struct mpls_entry_decoded dec;
-	struct net_device *out_dev;
 	struct mpls_dev *out_mdev;
+	struct mpls_route *rt;
+	struct mpls_path path;
 	struct mpls_dev *mdev;
-	unsigned int hh_len;
-	unsigned int new_header_size;
 	unsigned int mtu;
-	int err;
 
 	/* Careful this entire function runs inside of an rcu critical section */
 
@@ -415,9 +474,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 
 	/* Read and decode the label */
 	hdr = mpls_hdr(skb);
-	dec = mpls_entry_decode(hdr);
+	path.dec = mpls_entry_decode(hdr);
 
-	rt = mpls_route_input_rcu(net, dec.label);
+	rt = mpls_route_input_rcu(net, path.dec.label);
 	if (!rt) {
 		MPLS_INC_STATS(mdev, rx_noroute);
 		goto drop;
@@ -439,7 +498,7 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	skb_forward_csum(skb);
 
 	/* Verify ttl is valid */
-	if (dec.ttl <= 1)
+	if (path.dec.ttl <= 1)
 		goto err;
 
 	/* Find the output device */
@@ -453,50 +512,16 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	if (mpls_pkt_too_big(skb, mtu - new_header_size))
 		goto tx_err;
 
-	hh_len = LL_RESERVED_SPACE(out_dev);
-	if (!out_dev->header_ops)
-		hh_len = 0;
-
-	/* Ensure there is enough space for the headers in the skb */
-	if (skb_cow(skb, hh_len + new_header_size))
+	path.net = net;
+	path.rt = rt;
+	path.nh = nh;
+	path.dec.ttl--;
+	reason = mpls_forward_xmit(skb, &path);
+	if (reason == SKB_DROP_REASON_NOMEM)
 		goto tx_err;
-
-	skb->dev = out_dev;
-	skb->protocol = htons(ETH_P_MPLS_UC);
-
-	dec.ttl -= 1;
-	if (unlikely(!new_header_size && dec.bos)) {
-		/* Penultimate hop popping */
-		if (!mpls_egress(net, rt, skb, dec))
-			goto err;
-	} else {
-		bool bos;
-		int i;
-		skb_push(skb, new_header_size);
-		skb_reset_network_header(skb);
-		/* Push the new labels */
-		hdr = mpls_hdr(skb);
-		bos = dec.bos;
-		for (i = nh->nh_labels - 1; i >= 0; i--) {
-			hdr[i] = mpls_entry_encode(nh->nh_label[i],
-						   dec.ttl, 0, bos);
-			bos = false;
-		}
-	}
-
-	mpls_stats_inc_outucastpkts(net, out_dev, skb);
-
-	/* If via wasn't specified then send out using device address */
-	if (nh->nh_via_table == MPLS_NEIGH_TABLE_UNSPEC)
-		err = neigh_xmit(NEIGH_LINK_TABLE, out_dev,
-				 out_dev->dev_addr, skb);
-	else
-		err = neigh_xmit(nh->nh_via_table, out_dev,
-				 mpls_nh_via(rt, nh), skb);
-	if (err)
-		net_dbg_ratelimited("%s: packet transmission failed: %d\n",
-				    __func__, err);
-	return 0;
+	if (reason != SKB_NOT_DROPPED_YET)
+		goto err;
+	return NET_RX_SUCCESS;
 
 tx_err:
 	out_mdev = out_dev ? mpls_dev_rcu(out_dev) : NULL;
