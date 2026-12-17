@@ -22,6 +22,8 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
+	int				multipath_label_only;
+	int				multipath_hash_policy;
 	struct net_device		*dev;
 	struct mpls_pcpu_stats __percpu	*stats;
 
@@ -199,6 +201,8 @@ static inline struct mpls_dev *mpls_dev_get(const struct net *net,
 	return mpls_dereference(net, dev->mpls_ptr);
 }
 
+u32 mpls_flow_hash(const struct sk_buff *skb, unsigned int offset,
+		   u32 fallback, int policy);
 int nla_put_labels(struct sk_buff *skb, int attrtype,  u8 labels,
 		   const u32 label[]);
 int nla_get_labels(const struct nlattr *nla, u8 max_labels, u8 *labels,

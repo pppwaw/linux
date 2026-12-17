@@ -177,8 +177,9 @@ void mpls_stats_inc_outucastpkts(struct net *net,
 }
 EXPORT_SYMBOL_GPL(mpls_stats_inc_outucastpkts);
 
-static u32 mpls_multipath_hash(struct mpls_route *rt, struct sk_buff *skb)
+static u32 mpls_multipath_hash(struct sk_buff *skb, bool label_only, int policy)
 {
+	int depth = label_only || policy ? MAX_NEW_LABELS : MAX_MP_SELECT_LABELS;
 	struct mpls_entry_decoded dec;
 	unsigned int mpls_hdr_len = 0;
 	struct mpls_shim_hdr *hdr;
@@ -186,8 +187,7 @@ static u32 mpls_multipath_hash(struct mpls_route *rt, struct sk_buff *skb)
 	int label_index;
 	u32 hash = 0;
 
-	for (label_index = 0; label_index < MAX_MP_SELECT_LABELS;
-	     label_index++) {
+	for (label_index = 0; label_index < depth; label_index++) {
 		mpls_hdr_len += sizeof(*hdr);
 		if (!pskb_may_pull(skb, mpls_hdr_len))
 			break;
@@ -216,6 +216,10 @@ static u32 mpls_multipath_hash(struct mpls_route *rt, struct sk_buff *skb)
 
 		if (!dec.bos)
 			continue;
+		if (label_only)
+			break;
+		if (policy)
+			return mpls_flow_hash(skb, mpls_hdr_len, hash, policy);
 
 		/* found bottom label; does skb have room for a header? */
 		if (pskb_may_pull(skb, mpls_hdr_len + sizeof(struct iphdr))) {
@@ -258,9 +262,11 @@ static unsigned int mpls_nh_weight(const struct mpls_route *rt,
 }
 
 static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
-						   struct sk_buff *skb)
+						   struct sk_buff *skb,
+						   const struct mpls_dev *mdev)
 {
-	int nh_index;
+	int policy, nh_index;
+	bool label_only;
 	u16 total;
 	u32 hash;
 
@@ -271,15 +277,16 @@ static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
 	if (!total)
 		return NULL;
 
-	hash = mpls_multipath_hash(rt, skb);
-	if (!rt->rt_weighted) {
-		nh_index = hash % total;
-		if (total == rt->rt_nhn)
-			return mpls_get_nexthop(rt, nh_index);
-	} else {
-		/* Match the midpoint rounding of the IP FIB's 31-bit hash. */
+	label_only = !mdev || READ_ONCE(mdev->multipath_label_only);
+	policy = label_only ? 0 : READ_ONCE(mdev->multipath_hash_policy);
+	hash = mpls_multipath_hash(skb, label_only, policy);
+	/* Match the midpoint rounding of the IP FIB's 31-bit hash. */
+	if (rt->rt_weighted || policy)
 		nh_index = reciprocal_scale(hash | 1, total);
-	}
+	else
+		nh_index = hash % total;
+	if (!rt->rt_weighted && total == rt->rt_nhn)
+		return mpls_get_nexthop(rt, nh_index);
 
 	for_nexthops(rt) {
 		if (READ_ONCE(nh->nh_flags) & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
@@ -416,7 +423,7 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		goto drop;
 	}
 
-	nh = mpls_select_multipath(rt, skb);
+	nh = mpls_select_multipath(rt, skb, mdev);
 	if (!nh)
 		goto err;
 
@@ -1423,6 +1430,16 @@ static int mpls_conf_proc(const struct ctl_table *ctl, int write,
 	return ret;
 }
 
+#define MPLS_CONF(field, lo, hi) {				\
+	.procname	= #field,				\
+	.data		= MPLS_PERDEV_SYSCTL_OFFSET(field),	\
+	.maxlen		= sizeof_field(struct mpls_dev, field),	\
+	.mode		= 0644,					\
+	.proc_handler	= proc_dointvec_minmax,			\
+	.extra1		= lo,					\
+	.extra2		= hi,					\
+}
+
 static const struct ctl_table mpls_dev_table[] = {
 	{
 		.procname	= "input",
@@ -1431,6 +1448,8 @@ static const struct ctl_table mpls_dev_table[] = {
 		.proc_handler	= mpls_conf_proc,
 		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
 	},
+	MPLS_CONF(multipath_label_only, SYSCTL_ZERO, SYSCTL_ONE),
+	MPLS_CONF(multipath_hash_policy, SYSCTL_ZERO, SYSCTL_TWO),
 };
 
 static int mpls_dev_sysctl_register(struct net_device *dev,
@@ -1451,8 +1470,10 @@ static int mpls_dev_sysctl_register(struct net_device *dev,
 	 */
 	for (i = 0; i < table_size; i++) {
 		table[i].data = (char *)mdev + (uintptr_t)table[i].data;
-		table[i].extra1 = mdev;
-		table[i].extra2 = net;
+		if (table[i].proc_handler == mpls_conf_proc) {
+			table[i].extra1 = mdev;
+			table[i].extra2 = net;
+		}
 	}
 
 	snprintf(path, sizeof(path), "net/mpls/conf/%s", dev->name);
@@ -1508,6 +1529,7 @@ static struct mpls_dev *mpls_add_dev(struct net_device *dev)
 		u64_stats_init(&mpls_stats->syncp);
 	}
 
+	mdev->multipath_label_only = 1;
 	mdev->dev = dev;
 
 	err = mpls_dev_sysctl_register(dev, mdev);
@@ -2524,7 +2546,7 @@ static int mpls_getroute(struct sk_buff *in_skb, struct nlmsghdr *in_nlh,
 		}
 	}
 
-	nh = mpls_select_multipath(rt, skb);
+	nh = mpls_select_multipath(rt, skb, NULL);
 	if (!nh) {
 		err = -ENETUNREACH;
 		goto errout_free;

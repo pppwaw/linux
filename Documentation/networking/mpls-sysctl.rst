@@ -69,3 +69,23 @@ conf/<interface>/input - BOOL
 
 	* 0 - disabled (default)
 	* not 0 - enabled
+
+conf/<interface>/multipath_label_only - BOOL
+	Use only unreserved labels for ECMP. Stop after an entropy label
+	or 30 entries. RFC 9790 section 2.1.1.1 discourages guessing the
+	payload protocol from its first nibble. A shared stack without
+	entropy selects one path for all flows.
+
+	* 1 - hash labels only, overriding multipath_hash_policy (default)
+	* 0 - allow inspection on an input carrying known IP payloads
+
+conf/<interface>/multipath_hash_policy - INTEGER
+	Select the input hash when multipath_label_only is zero.
+
+	* 0 - original four-label and IP header hash (default)
+	* 1 - inner IP addresses, protocol and ports when available
+	* 2 - inner IP addresses, plus IPv6 flow label and protocol
+
+	Policies 1 and 2 use the IP FIB hash seed when IP multipath is
+	enabled. Look through at most 30 labels. An entropy label ends
+	the search. Keep the label hash if no IP flow can be extracted.
