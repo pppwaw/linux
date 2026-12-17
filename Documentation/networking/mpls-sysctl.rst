@@ -42,15 +42,19 @@ platform_labels - INTEGER
 	Default: 0
 
 ip_ttl_propagate - BOOL
-	Control whether TTL is propagated from the IPv4/IPv6 header to
-	the MPLS header on imposing labels and propagated from the
-	MPLS header to the IPv4/IPv6 header on popping the last label.
+	Use the IP TTL or Hop Limit when imposing a label and propagate
+	the label TTL when popping. A route's ttl-propagate setting
+	overrides this namespace default.
 
-	If disabled, the MPLS transport network will appear as a
-	single hop to transit traffic.
+	* 1 - Uniform (default). At penultimate hop popping (PHP), copy
+	  the decremented top TTL to the exposed MPLS or IP header.
+	* 0 - Short Pipe. At PHP, check the outer TTL and leave the
+	  exposed header unchanged. The egress decrements its TTL when
+	  routing it. Earlier kernels also decremented the IP TTL at PHP.
 
-	* 0 - disabled / RFC 3443 [Short] Pipe Model
-	* 1 - enabled / RFC 3443 Uniform Model (default)
+	A pop to loopback continues local processing without consuming
+	another hop. This also applies to stacked Explicit NULL labels
+	(RFC 4182). See RFC 3443 sections 3.4 and 3.5.
 
 default_ttl - INTEGER
 	Default TTL value to use for MPLS packets where it cannot be

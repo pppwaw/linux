@@ -300,76 +300,48 @@ static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
 	return NULL;
 }
 
-static bool mpls_egress(struct net *net, struct mpls_route *rt,
-			struct sk_buff *skb, struct mpls_entry_decoded dec)
+static bool mpls_propagate_ttl(const struct mpls_path *path)
 {
-	enum mpls_payload_type payload_type;
-	bool success = false;
+	u8 propagate = path->rt->rt_ttl_propagate;
 
-	/* The IPv4 code below accesses through the IPv4 header
-	 * checksum, which is 12 bytes into the packet.
-	 * The IPv6 code below accesses through the IPv6 hop limit
-	 * which is 8 bytes into the packet.
-	 *
-	 * For all supported cases there should always be at least 12
-	 * bytes of packet data present.  The IPv4 header is 20 bytes
-	 * without options and the IPv6 header is always 40 bytes
-	 * long.
-	 */
-	if (!pskb_may_pull(skb, 12))
+	return propagate == MPLS_TTL_PROP_ENABLED ||
+	       (propagate == MPLS_TTL_PROP_DEFAULT &&
+		READ_ONCE(path->net->mpls.ip_ttl_propagate));
+}
+
+static bool mpls_egress(struct sk_buff *skb, const struct mpls_path *path)
+{
+	u8 type = path->rt->rt_payload_type;
+	struct iphdr *iph;
+
+	if (!pskb_may_pull(skb, sizeof(*iph)))
 		return false;
 
-	payload_type = rt->rt_payload_type;
-	if (payload_type == MPT_UNSPEC)
-		payload_type = ip_hdr(skb)->version;
+	iph = ip_hdr(skb);
+	if (type != MPT_UNSPEC && type != iph->version)
+		return false;
 
-	switch (payload_type) {
-	case MPT_IPV4: {
-		struct iphdr *hdr4 = ip_hdr(skb);
-		u8 new_ttl;
+	switch (iph->version) {
+	case MPT_IPV4:
+		if (iph->ihl < 5 || iph->ihl * 4 > skb->len)
+			return false;
 		skb->protocol = htons(ETH_P_IP);
-
-		/* If propagating TTL, take the decremented TTL from
-		 * the incoming MPLS header, otherwise decrement the
-		 * TTL, but only if not 0 to avoid underflow.
-		 */
-		if (rt->rt_ttl_propagate == MPLS_TTL_PROP_ENABLED ||
-		    (rt->rt_ttl_propagate == MPLS_TTL_PROP_DEFAULT &&
-		     net->mpls.ip_ttl_propagate))
-			new_ttl = dec.ttl;
-		else
-			new_ttl = hdr4->ttl ? hdr4->ttl - 1 : 0;
-
-		csum_replace2(&hdr4->check,
-			      htons(hdr4->ttl << 8),
-			      htons(new_ttl << 8));
-		hdr4->ttl = new_ttl;
-		success = true;
-		break;
-	}
-	case MPT_IPV6: {
-		struct ipv6hdr *hdr6 = ipv6_hdr(skb);
+		if (mpls_propagate_ttl(path)) {
+			csum_replace2(&iph->check, htons(iph->ttl << 8),
+				      htons(path->dec.ttl << 8));
+			iph->ttl = path->dec.ttl;
+		}
+		return true;
+	case MPT_IPV6:
+		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
+			return false;
 		skb->protocol = htons(ETH_P_IPV6);
-
-		/* If propagating TTL, take the decremented TTL from
-		 * the incoming MPLS header, otherwise decrement the
-		 * hop limit, but only if not 0 to avoid underflow.
-		 */
-		if (rt->rt_ttl_propagate == MPLS_TTL_PROP_ENABLED ||
-		    (rt->rt_ttl_propagate == MPLS_TTL_PROP_DEFAULT &&
-		     net->mpls.ip_ttl_propagate))
-			hdr6->hop_limit = dec.ttl;
-		else if (hdr6->hop_limit)
-			hdr6->hop_limit = hdr6->hop_limit - 1;
-		success = true;
-		break;
+		if (mpls_propagate_ttl(path))
+			ipv6_hdr(skb)->hop_limit = path->dec.ttl;
+		return true;
+	default:
+		return false;
 	}
-	case MPT_UNSPEC:
-		/* Should have decided which protocol it is by now */
-		break;
-	}
-
-	return success;
 }
 
 /* Only a successful handoff consumes the skb. */
@@ -379,7 +351,7 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 	struct mpls_entry_decoded dec = path->dec;
 	struct net_device *out_dev = path->nh->nh_dev;
 	const struct mpls_nh *nh = path->nh;
-	struct mpls_route *rt = path->rt;
+	const struct mpls_route *rt = path->rt;
 	unsigned int new_header_size;
 	struct mpls_shim_hdr *hdr;
 	unsigned int hh_len;
@@ -397,10 +369,19 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 	skb->dev = out_dev;
 	skb->protocol = htons(ETH_P_MPLS_UC);
 
-	if (unlikely(!new_header_size && dec.bos)) {
-		/* Penultimate hop popping */
-		if (!mpls_egress(path->net, rt, skb, dec))
-			return SKB_DROP_REASON_INVALID_PROTO;
+	if (!new_header_size) {
+		if (dec.bos) {
+			if (!mpls_egress(skb, path))
+				return SKB_DROP_REASON_INVALID_PROTO;
+		} else {
+			if (!pskb_may_pull(skb, MPLS_HLEN))
+				return SKB_DROP_REASON_PKT_TOO_SMALL;
+			hdr = mpls_hdr(skb);
+			if (mpls_propagate_ttl(path)) {
+				hdr->label_stack_entry &= ~htonl(MPLS_LS_TTL_MASK);
+				hdr->label_stack_entry |= htonl(dec.ttl);
+			}
+		}
 	} else {
 		bool bos;
 		int i;
@@ -515,7 +496,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	path.net = net;
 	path.rt = rt;
 	path.nh = nh;
-	path.dec.ttl--;
+	/* A loopback pop continues the same hop (RFC 3443, section 3.4). */
+	if (new_header_size || out_dev != net->loopback_dev)
+		path.dec.ttl--;
 	reason = mpls_forward_xmit(skb, &path);
 	if (reason == SKB_DROP_REASON_NOMEM)
 		goto tx_err;

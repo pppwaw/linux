@@ -160,7 +160,7 @@ struct mpls_route { /* next hop label forwarding entry */
 
 struct mpls_path {
 	struct net *net;
-	struct mpls_route *rt;
+	const struct mpls_route *rt;
 	const struct mpls_nh *nh;
 	struct mpls_entry_decoded dec;
 };
