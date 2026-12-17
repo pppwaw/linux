@@ -455,9 +455,9 @@ static bool mpls_pop_entropy(struct sk_buff *skb, struct mpls_path *path)
 static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 			struct packet_type *pt, struct net_device *orig_dev)
 {
+	enum skb_drop_reason reason = SKB_DROP_REASON_UNHANDLED_PROTO;
 	struct net *net = dev_net_rcu(dev);
 	unsigned int new_header_size, mtu;
-	enum skb_drop_reason reason;
 	struct net_device *out_dev;
 	struct mpls_shim_hdr *hdr;
 	const struct mpls_nh *nh;
@@ -475,38 +475,49 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	MPLS_INC_STATS_LEN(mdev, skb->len, rx_packets,
 			   rx_bytes);
 
-	if (!mdev->input_enabled) {
+	if (!READ_ONCE(mdev->input_enabled)) {
 		MPLS_INC_STATS(mdev, rx_dropped);
 		goto drop;
 	}
 
-	if (skb->pkt_type != PACKET_HOST)
+	if (skb->pkt_type != PACKET_HOST) {
+		reason = SKB_DROP_REASON_OTHERHOST;
 		goto err;
+	}
 
-	if ((skb = skb_share_check(skb, GFP_ATOMIC)) == NULL)
+	skb = skb_share_check(skb, GFP_ATOMIC);
+	if (!skb) {
+		reason = SKB_DROP_REASON_NOMEM;
 		goto err;
+	}
 
-	if (!pskb_may_pull(skb, sizeof(*hdr)))
+	if (!pskb_may_pull(skb, sizeof(*hdr))) {
+		reason = SKB_DROP_REASON_PKT_TOO_SMALL;
 		goto err;
+	}
 
 	skb_dst_drop(skb);
 
 	/* Read and decode the label */
 	hdr = mpls_hdr(skb);
 	path.dec = mpls_entry_decode(hdr);
+	reason = SKB_DROP_REASON_INVALID_PROTO;
 	if (unlikely(path.dec.label == MPLS_LABEL_ENTROPY) &&
 	    (path.dec.bos || !READ_ONCE(mdev->accept_eli)))
 		goto err;
 
 	rt = mpls_route_input_rcu(net, path.dec.label);
 	if (!rt) {
+		reason = SKB_DROP_REASON_NO_TX_TARGET;
 		MPLS_INC_STATS(mdev, rx_noroute);
 		goto drop;
 	}
 
 	nh = mpls_select_multipath(rt, skb, mdev);
-	if (!nh)
+	if (!nh) {
+		reason = SKB_DROP_REASON_NO_TX_TARGET;
 		goto err;
+	}
 
 	path.dscp = READ_ONCE(mdev->tc_to_dscp[path.dec.tc]);
 	path.ecn = READ_ONCE(mdev->ecn);
@@ -547,22 +558,24 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	out_dev = nh->nh_dev;
 	path.mtu = out_dev ? min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev)) : 0;
 	if (unlikely(path.dec.ttl <= 1)) {
+		reason = SKB_DROP_REASON_IP_TTL_EXCEEDED;
 		mpls_exception(skb, &path, READ_ONCE(mdev->icmp), 0);
 		goto err;
 	}
-	if (!mpls_output_possible(out_dev))
+	if (!mpls_output_possible(out_dev)) {
+		reason = SKB_DROP_REASON_DEV_READY;
 		goto tx_err;
+	}
 
 	new_header_size = mpls_nh_header_size(nh);
 	/* A loopback pop continues the same hop (RFC 3443, section 3.4). */
 	if (new_header_size || out_dev != net->loopback_dev)
 		path.dec.ttl--;
 
-	if (path.mtu <= new_header_size)
-		goto tx_err;
-	mtu = path.mtu - new_header_size;
-	if (unlikely(mpls_pkt_too_big(skb, mtu))) {
-		if (!mpls_exception(skb, &path, READ_ONCE(mdev->icmp), mtu))
+	mtu = path.mtu > new_header_size ? path.mtu - new_header_size : 0;
+	if (unlikely(!mtu || mpls_pkt_too_big(skb, mtu))) {
+		reason = SKB_DROP_REASON_PKT_TOO_BIG;
+		if (!mtu || !mpls_exception(skb, &path, READ_ONCE(mdev->icmp), mtu))
 			goto tx_err;
 		consume_skb(skb);
 		return NET_RX_SUCCESS;
@@ -583,7 +596,7 @@ tx_err:
 err:
 	MPLS_INC_STATS(mdev, rx_errors);
 drop:
-	kfree_skb(skb);
+	kfree_skb_reason(skb, reason);
 	return NET_RX_DROP;
 }
 
