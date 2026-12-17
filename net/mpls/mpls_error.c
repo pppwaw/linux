@@ -88,7 +88,7 @@ static bool mpls_icmp4_allowed(struct sk_buff *skb)
 	       type <= NR_ICMP_TYPES && !icmp_is_err(type);
 }
 
-static bool mpls_icmp6_allowed(struct sk_buff *skb)
+static bool mpls_icmp6_allowed(struct sk_buff *skb, bool too_big)
 {
 	const struct ipv6hdr *ip;
 	unsigned int len;
@@ -105,7 +105,7 @@ static bool mpls_icmp6_allowed(struct sk_buff *skb)
 	if (ipv6_addr_any(&ip->saddr) || ipv6_addr_loopback(&ip->saddr) ||
 	    ipv6_addr_is_multicast(&ip->saddr) || ipv6_addr_v4mapped(&ip->saddr) ||
 	    ipv6_addr_any(&ip->daddr) || ipv6_addr_loopback(&ip->daddr) ||
-	    ipv6_addr_is_multicast(&ip->daddr))
+	    (!too_big && ipv6_addr_is_multicast(&ip->daddr)))
 		return false;
 	skb->protocol = htons(ETH_P_IPV6);
 	next = ip->nexthdr;
@@ -119,10 +119,69 @@ static bool mpls_icmp6_allowed(struct sk_buff *skb)
 	       (type & ICMPV6_INFOMSG_MASK) && type != NDISC_REDIRECT;
 }
 
+/* Preserve option alignment but suppress non-copied options after fragment zero. */
+static bool mpls_fragment_options(const struct iphdr *ip, u8 *options)
+{
+	int len = ip->ihl * 4 - sizeof(*ip);
+	int i = 0;
+
+	memcpy(options, ip + 1, len);
+	while (i < len && options[i] != IPOPT_END) {
+		int size;
+
+		if (options[i] == IPOPT_NOOP) {
+			i++;
+			continue;
+		}
+		if (i + 1 >= len)
+			return false;
+		size = options[i + 1];
+		if (size < 2 || size > len - i)
+			return false;
+		if (!IPOPT_COPIED(options[i]))
+			memset(options + i, IPOPT_NOOP, size);
+		i += size;
+	}
+	return true;
+}
+
+static bool mpls_fragment(struct sk_buff *skb, const struct mpls_path *path,
+			  const struct mpls_shim_hdr *stack, int inner,
+			  unsigned int mtu)
+{
+	unsigned int hlen = ip_hdrlen(skb);
+	unsigned int optlen = hlen - sizeof(struct iphdr);
+	struct ip_frag_state state;
+	u8 options[MAX_IPOPTLEN];
+
+	if (mtu < hlen + 8 || (optlen && !mpls_fragment_options(ip_hdr(skb), options)) ||
+	    (skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)))
+		return false;
+	ip_frag_init(skb, hlen, LL_MAX_HEADER + inner +
+		     path->nh->nh_labels * MPLS_HLEN, mtu - hlen, false, &state);
+	while (state.left) {
+		struct sk_buff *frag = ip_frag_next(skb, &state);
+
+		if (IS_ERR(frag))
+			return false;
+		if (optlen && (ip_hdr(frag)->frag_off & htons(IP_OFFSET))) {
+			memcpy(ip_hdr(frag) + 1, options, optlen);
+			ip_send_check(ip_hdr(frag));
+		}
+		memcpy(skb_push(frag, inner), stack + path->pop_bytes / MPLS_HLEN, inner);
+		skb_reset_network_header(frag);
+		if (mpls_forward_xmit(frag, path)) {
+			kfree_skb(frag);
+			return false;
+		}
+	}
+	return true;
+}
+
 #define MPLS_ICMP_TTL 64
 
 static bool mpls_reply4(struct sk_buff *reply, struct sk_buff *skb,
-			bool via_lsp)
+			bool via_lsp, bool too_big)
 {
 	struct net_device *dev = skb->dev;
 	struct net *net = dev_net_rcu(dev);
@@ -141,8 +200,8 @@ static bool mpls_reply4(struct sk_buff *reply, struct sk_buff *skb,
 			.flowi4_oif = l3mdev_master_ifindex_rcu(dev),
 			.flowi4_proto = IPPROTO_ICMP,
 			.flowi4_mark = IP4_REPLY_MARK(net, skb->mark),
-			.fl4_icmp_type = ICMP_TIME_EXCEEDED,
-			.fl4_icmp_code = ICMP_EXC_TTL,
+			.fl4_icmp_type = too_big ? ICMP_DEST_UNREACH : ICMP_TIME_EXCEEDED,
+			.fl4_icmp_code = too_big ? ICMP_FRAG_NEEDED : ICMP_EXC_TTL,
 			.daddr = ip->daddr,
 		};
 		struct rtable *rt = ip_route_output_key(net, &fl);
@@ -161,7 +220,7 @@ static bool mpls_reply4(struct sk_buff *reply, struct sk_buff *skb,
 
 #if IS_ENABLED(CONFIG_IPV6)
 static bool mpls_reply6(struct sk_buff *reply, struct sk_buff *skb,
-			bool via_lsp)
+			bool via_lsp, bool too_big)
 {
 	struct net_device *dev = skb->dev;
 	struct net *net = dev_net_rcu(dev);
@@ -181,7 +240,7 @@ static bool mpls_reply6(struct sk_buff *reply, struct sk_buff *skb,
 			.flowi6_oif = scoped ? dev->ifindex : l3mdev_master_ifindex_rcu(dev),
 			.flowi6_proto = IPPROTO_ICMPV6,
 			.flowi6_mark = IP6_REPLY_MARK(net, skb->mark),
-			.fl6_icmp_type = ICMPV6_TIME_EXCEED,
+			.fl6_icmp_type = too_big ? ICMPV6_PKT_TOOBIG : ICMPV6_TIME_EXCEED,
 			.daddr = ip->daddr,
 		};
 		struct dst_entry *dst = ip6_dst_lookup_flow(net, NULL, &fl, NULL);
@@ -201,7 +260,7 @@ static bool mpls_reply6(struct sk_buff *reply, struct sk_buff *skb,
 #endif
 
 static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
-		       unsigned int limit)
+		       unsigned int mtu, unsigned int limit)
 {
 	unsigned int len;
 	struct icmphdr *icmp;
@@ -223,14 +282,17 @@ static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
 	if (v6) {
 		struct ipv6hdr *ip = ipv6_hdr(reply);
 
-		icmp->type = ICMPV6_TIME_EXCEED;
+		icmp->type = mtu ? ICMPV6_PKT_TOOBIG : ICMPV6_TIME_EXCEED;
+		icmp->un.gateway = htonl(mtu);
 		ip->payload_len = htons(len);
 		icmp->checksum = csum_ipv6_magic(&ip->saddr, &ip->daddr, len,
 						 IPPROTO_ICMPV6, csum_partial(icmp, len, 0));
 	} else {
 		struct iphdr *ip = ip_hdr(reply);
 
-		icmp->type = ICMP_TIME_EXCEEDED;
+		icmp->type = mtu ? ICMP_DEST_UNREACH : ICMP_TIME_EXCEEDED;
+		icmp->code = mtu ? ICMP_FRAG_NEEDED : ICMP_EXC_TTL;
+		icmp->un.frag.mtu = htons(mtu);
 		icmp->checksum = ip_compute_csum(icmp, len);
 		ip->tot_len = htons(reply->len);
 		ip_send_check(ip);
@@ -239,7 +301,7 @@ static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
 }
 
 static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
-			    bool via_lsp,
+			    bool via_lsp, unsigned int mtu,
 			    struct mpls_shim_hdr *stack, int bytes)
 {
 	bool v6 = IS_ENABLED(CONFIG_IPV6) && skb->protocol == htons(ETH_P_IPV6);
@@ -260,7 +322,7 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 		limit = min(limit, path->mtu - labels);
 		headroom += labels;
 	}
-	if (!icmp_ratelimit_skb(skb))
+	if (!icmp_ratelimit_skb(skb, !mtu))
 		return;
 	reply = alloc_skb(headroom + limit, GFP_ATOMIC);
 	if (!reply)
@@ -269,11 +331,11 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 	skb_reset_network_header(reply);
 	if (v6) {
 #if IS_ENABLED(CONFIG_IPV6)
-		if (!mpls_reply6(reply, skb, via_lsp))
+		if (!mpls_reply6(reply, skb, via_lsp, mtu))
 			goto drop;
 #endif
 	} else {
-		if (!mpls_reply4(reply, skb, via_lsp))
+		if (!mpls_reply4(reply, skb, via_lsp, mtu))
 			goto drop;
 	}
 	out = via_lsp ? path->nh->nh_dev : skb_dst_dev_rcu(reply);
@@ -283,7 +345,7 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 			goto drop;
 		limit = min(limit, dst_mtu(skb_dst(reply)));
 	}
-	if (!mpls_quote(reply, skb, v6, limit))
+	if (!mpls_quote(reply, skb, v6, mtu, limit))
 		goto drop;
 	if (v6) {
 #if IS_ENABLED(CONFIG_IPV6)
@@ -328,47 +390,65 @@ drop:
 	kfree_skb(reply);
 }
 
-static void mpls_time_exceeded_one(struct sk_buff *skb, struct mpls_path *path,
-				   int mode)
+static bool mpls_exception_one(struct sk_buff *skb, struct mpls_path *path,
+			       int mode, unsigned int mtu)
 {
 	struct mpls_shim_hdr stack[MAX_NEW_LABELS];
-	int bytes;
+	int bytes, inner;
 
 	bytes = mpls_pull_stack(skb, stack);
 	if (!bytes || bytes < path->pop_bytes)
-		return;
+		return false;
+	inner = bytes - path->pop_bytes;
+	if (mtu) {
+		if (mtu <= inner)
+			return false;
+		mtu -= inner;
+	}
 	switch (ip_hdr(skb)->version) {
 	case 4:
-		if (!mpls_ipv4_valid(skb) || !mpls_icmp4_allowed(skb))
-			return;
+		if (!mpls_ipv4_valid(skb))
+			return false;
+		if (mtu && !(ip_hdr(skb)->frag_off & htons(IP_DF)))
+			return mpls_fragment(skb, path, stack, inner, mtu);
+		if (!mpls_icmp4_allowed(skb))
+			return false;
 		break;
 	case 6:
-		if (!mpls_icmp6_allowed(skb))
-			return;
+		if (!mpls_icmp6_allowed(skb, mtu))
+			return false;
 		break;
 	default:
-		return;
+		return false;
 	}
-	mpls_send_error(skb, path, mode == 2, stack, bytes);
+	mpls_send_error(skb, path, mode == 2, mtu, stack, bytes);
+	return false;
 }
 
-void mpls_time_exceeded(struct sk_buff *skb, struct mpls_path *path, int mode)
+/* The caller owns skb. Only successful fragmentation replaces the drop. */
+bool mpls_exception(struct sk_buff *skb, struct mpls_path *path,
+		    int mode, unsigned int mtu)
 {
-	struct sk_buff *segs;
+	struct sk_buff *segs, *seg, *next;
 
 	if (!mode)
-		return;
-	/* Restore the received stack before segmenting. Quote one wire packet. */
+		return false;
+	/* Restore the received label stack for MPLS GSO. */
 	skb_push(skb, path->pop_bytes);
-	if (!skb_is_gso(skb)) {
-		mpls_time_exceeded_one(skb, path, mode);
-		return;
-	}
+	if (!skb_is_gso(skb))
+		return mpls_exception_one(skb, path, mode, mtu);
 
 	skb_reset_network_header(skb);
 	segs = __skb_gso_segment(skb, NETIF_F_SG, false, 0);
 	if (IS_ERR_OR_NULL(segs))
-		return;
-	mpls_time_exceeded_one(segs, path, mode);
-	kfree_skb_list(segs);
+		return false;
+	/* Quote one wire packet or fragment every DF-clear IPv4 segment. */
+	skb_list_walk_safe(segs, seg, next) {
+		if (!mpls_exception_one(seg, path, mode, mtu)) {
+			kfree_skb_list(seg);
+			return false;
+		}
+		consume_skb(seg);
+	}
+	return true;
 }

@@ -276,7 +276,7 @@ void icmp_global_consume(struct net *net)
 
 #if IS_ENABLED(CONFIG_MPLS_ROUTING)
 /* The caller holds RCU and has validated the network header. */
-bool icmp_ratelimit_skb(const struct sk_buff *skb)
+bool icmp_ratelimit_skb(const struct sk_buff *skb, bool per_peer)
 {
 	struct net *net = dev_net_rcu(skb->dev);
 	struct inet_peer *peer = NULL;
@@ -284,6 +284,8 @@ bool icmp_ratelimit_skb(const struct sk_buff *skb)
 
 	if (!icmp_global_allow(net))
 		return false;
+	if (!per_peer)
+		goto consume;
 
 	switch (skb->protocol) {
 	case htons(ETH_P_IP):
@@ -306,6 +308,7 @@ bool icmp_ratelimit_skb(const struct sk_buff *skb)
 	}
 	if (delay && !inet_peer_xrlim_allow(peer, delay))
 		return false;
+consume:
 	icmp_global_consume(net);
 	return true;
 }

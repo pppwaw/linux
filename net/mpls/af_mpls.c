@@ -456,7 +456,7 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 			struct packet_type *pt, struct net_device *orig_dev)
 {
 	struct net *net = dev_net_rcu(dev);
-	unsigned int new_header_size;
+	unsigned int new_header_size, mtu;
 	enum skb_drop_reason reason;
 	struct net_device *out_dev;
 	struct mpls_shim_hdr *hdr;
@@ -547,19 +547,27 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	out_dev = nh->nh_dev;
 	path.mtu = out_dev ? min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev)) : 0;
 	if (unlikely(path.dec.ttl <= 1)) {
-		mpls_time_exceeded(skb, &path, READ_ONCE(mdev->icmp));
+		mpls_exception(skb, &path, READ_ONCE(mdev->icmp), 0);
 		goto err;
 	}
 	if (!mpls_output_possible(out_dev))
 		goto tx_err;
 
 	new_header_size = mpls_nh_header_size(nh);
-	if (path.mtu <= new_header_size || mpls_pkt_too_big(skb, path.mtu - new_header_size))
-		goto tx_err;
-
 	/* A loopback pop continues the same hop (RFC 3443, section 3.4). */
 	if (new_header_size || out_dev != net->loopback_dev)
 		path.dec.ttl--;
+
+	if (path.mtu <= new_header_size)
+		goto tx_err;
+	mtu = path.mtu - new_header_size;
+	if (unlikely(mpls_pkt_too_big(skb, mtu))) {
+		if (!mpls_exception(skb, &path, READ_ONCE(mdev->icmp), mtu))
+			goto tx_err;
+		consume_skb(skb);
+		return NET_RX_SUCCESS;
+	}
+
 	reason = mpls_forward_xmit(skb, &path);
 	if (reason == SKB_DROP_REASON_NOMEM)
 		goto tx_err;

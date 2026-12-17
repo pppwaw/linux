@@ -226,10 +226,13 @@ static inline struct mpls_dev *mpls_dev_get(const struct net *net,
 enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 				       const struct mpls_path *path);
 #if IS_ENABLED(CONFIG_INET)
-void mpls_time_exceeded(struct sk_buff *skb, struct mpls_path *path, int mode);
+bool mpls_exception(struct sk_buff *skb, struct mpls_path *path,
+		    int mode, unsigned int mtu);
 #else
-static inline void mpls_time_exceeded(struct sk_buff *skb, struct mpls_path *path, int mode)
+static inline bool mpls_exception(struct sk_buff *skb, struct mpls_path *path,
+				  int mode, unsigned int mtu)
 {
+	return false;
 }
 #endif
 

@@ -161,7 +161,8 @@ conf/<interface>/ecn - BOOL
 	ECN and the entire domain agrees on the marking convention.
 
 conf/<interface>/icmp - INTEGER
-	Control Time Exceeded for a top label TTL of 0 or 1 on IP traffic.
+	Control IP error handling for a top label TTL of 0 or 1 and for
+	packets that exceed the outgoing MTU.
 	Requires IPv4 networking. IPv6 replies also require IPv6 support.
 
 	* 0 - drop silently (default)
@@ -177,5 +178,12 @@ conf/<interface>/icmp - INTEGER
 	There is no fallback between modes. Mode 2 bypasses local IP
 	OUTPUT filtering. Spoofed sources can cause reflection.
 
-	The namespace ICMP budget and peer limits apply. For GSO traffic
-	load mpls_gso so a wire segment can supply the quote.
+	In modes 1 and 2, fragment oversized IPv4 packets with DF clear
+	and restore the outgoing stack on each fragment. With DF set,
+	send Fragmentation Needed. For IPv6 send Packet Too Big. The MTU
+	excludes both the new and retained labels. Allow space for
+	a 1280-byte IPv6 packet plus the outgoing labels. The router
+	never fragments IPv6 packets.
+
+	The namespace ICMP budget applies to all replies. Time Exceeded
+	also uses the peer limit. Load mpls_gso to handle GSO packets.
