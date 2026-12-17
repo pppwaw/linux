@@ -123,8 +123,10 @@ static int mpls_xmit(struct sk_buff *skb)
 	hdr = mpls_hdr(skb);
 	bos = true;
 	for (i = tun_encap_info->labels - 1; i >= 0; i--) {
+		bool el = i && tun_encap_info->label[i - 1] == MPLS_LABEL_ENTROPY;
+
 		hdr[i] = mpls_entry_encode(tun_encap_info->label[i],
-					   ttl, 0, bos);
+					   el ? 0 : ttl, 0, bos);
 		bos = false;
 	}
 

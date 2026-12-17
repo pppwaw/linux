@@ -392,8 +392,15 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 		hdr = mpls_hdr(skb);
 		bos = dec.bos;
 		for (i = nh->nh_labels - 1; i >= 0; i--) {
-			hdr[i] = mpls_entry_encode(nh->nh_label[i],
-						   dec.ttl, 0, bos);
+			u32 label = nh->nh_label[i];
+			u8 ttl = dec.ttl;
+
+			if (i && nh->nh_label[i - 1] == MPLS_LABEL_ENTROPY) {
+				ttl = 0;
+				if (path->entropy)
+					label = path->entropy;
+			}
+			hdr[i] = mpls_entry_encode(label, ttl, 0, bos);
 			bos = false;
 		}
 	}
@@ -411,6 +418,28 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 		net_dbg_ratelimited("%s: packet transmission failed: %d\n",
 				    __func__, err);
 	return SKB_NOT_DROPPED_YET;
+}
+
+/* Select the nexthop before stripping a newly exposed ELI (RFC 6790). */
+static bool mpls_pop_entropy(struct sk_buff *skb, struct mpls_path *path)
+{
+	struct mpls_entry_decoded eli, el;
+
+	if (!pskb_may_pull(skb, MPLS_HLEN))
+		return false;
+	eli = mpls_entry_decode(mpls_hdr(skb));
+	if (eli.label != MPLS_LABEL_ENTROPY)
+		return true;
+	if (eli.bos || !pskb_may_pull(skb, 2 * MPLS_HLEN))
+		return false;
+	el = mpls_entry_decode(mpls_hdr(skb) + 1);
+	if (el.label < MPLS_LABEL_FIRST_UNRESERVED)
+		return false;
+	path->dec.bos = el.bos;
+	path->pop_bytes += 2 * MPLS_HLEN;
+	skb_pull(skb, 2 * MPLS_HLEN);
+	skb_reset_network_header(skb);
+	return true;
 }
 
 static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
@@ -456,6 +485,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	/* Read and decode the label */
 	hdr = mpls_hdr(skb);
 	path.dec = mpls_entry_decode(hdr);
+	if (unlikely(path.dec.label == MPLS_LABEL_ENTROPY) &&
+	    (path.dec.bos || !READ_ONCE(mdev->accept_eli)))
+		goto err;
 
 	rt = mpls_route_input_rcu(net, path.dec.label);
 	if (!rt) {
@@ -467,9 +499,21 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	if (!nh)
 		goto err;
 
-	/* Pop the label */
-	skb_pull(skb, sizeof(*hdr));
+	path.entropy = 0;
+	if (rt->rt_has_eli && READ_ONCE(mdev->auto_entropy)) {
+		u32 hash;
+
+		hash = mpls_multipath_hash(skb, READ_ONCE(mdev->multipath_label_only), 1);
+		path.entropy = MPLS_LABEL_FIRST_UNRESERVED +
+			reciprocal_scale(hash, BIT(20) - MPLS_LABEL_FIRST_UNRESERVED);
+	}
+
+	/* A top-level ELI and its entropy label are consumed as a pair. */
+	path.pop_bytes = path.dec.label == MPLS_LABEL_ENTROPY ? 0 : MPLS_HLEN;
+	skb_pull(skb, path.pop_bytes);
 	skb_reset_network_header(skb);
+	if (!nh->nh_labels && !path.dec.bos && !mpls_pop_entropy(skb, &path))
+		goto err;
 
 	skb_orphan(skb);
 
@@ -1091,6 +1135,14 @@ static int mpls_route_add(struct mpls_route_config *cfg,
 	if (err)
 		goto freert;
 
+	for_nexthops(rt) {
+		int i;
+
+		for (i = 0; i < nh->nh_labels; i++)
+			if (nh->nh_label[i] == MPLS_LABEL_ENTROPY)
+				rt->rt_has_eli = true;
+	} endfor_nexthops(rt);
+
 	mpls_route_update(net, index, rt, &cfg->rc_nlinfo);
 
 	return 0;
@@ -1456,6 +1508,8 @@ static const struct ctl_table mpls_dev_table[] = {
 		.proc_handler	= mpls_conf_proc,
 		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
 	},
+	MPLS_CONF(accept_eli, SYSCTL_ZERO, SYSCTL_ONE),
+	MPLS_CONF(auto_entropy, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(multipath_label_only, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(multipath_hash_policy, SYSCTL_ZERO, SYSCTL_TWO),
 };
@@ -1862,6 +1916,15 @@ int nla_get_labels(const struct nlattr *nla, u8 max_labels, u8 *labels,
 		}
 
 		switch (dec.label) {
+		case MPLS_LABEL_EXTENSION:
+		case MPLS_LABEL_ENTROPY:
+			/* The stack is decoded from the bottom up. */
+			if (bos || label[i + 1] < MPLS_LABEL_FIRST_UNRESERVED) {
+				NL_SET_ERR_MSG_ATTR(extack, nla,
+						    "ELI and XL must precede an unreserved label");
+				return -EINVAL;
+			}
+			break;
 		case MPLS_LABEL_IMPLNULL:
 			/* RFC3032: This is a label that an LSR may
 			 * assign and distribute, but which never
@@ -2615,13 +2678,33 @@ errout_free:
 	return err;
 }
 
+static struct mpls_route *mpls_local_route(struct net *net, u8 type)
+{
+	struct net_device *lo = net->loopback_dev;
+	struct mpls_route *rt;
+
+	rt = mpls_rt_alloc(1, lo->addr_len, 0);
+	if (IS_ERR(rt))
+		return rt;
+
+	rt->rt_nh->nh_dev = lo;
+	netdev_hold(lo, &rt->rt_nh->nh_dev_tracker, GFP_KERNEL);
+	rt->rt_protocol = RTPROT_KERNEL;
+	rt->rt_payload_type = type;
+	rt->rt_ttl_propagate = MPLS_TTL_PROP_DEFAULT;
+	rt->rt_nh->nh_via_table = NEIGH_LINK_TABLE;
+	rt->rt_nh->nh_via_alen = lo->addr_len;
+	memcpy(__mpls_nh_via(rt, rt->rt_nh), lo->dev_addr, lo->addr_len);
+	return rt;
+}
+
 static int resize_platform_label_table(struct net *net, size_t limit)
 {
 	size_t size = sizeof(struct mpls_route *) * limit;
 	size_t old_limit;
 	size_t cp_size;
 	struct mpls_route __rcu **labels = NULL, **old;
-	struct mpls_route *rt0 = NULL, *rt2 = NULL;
+	struct mpls_route *rt0 = NULL, *rt2 = NULL, *rt7 = NULL;
 	unsigned index;
 
 	if (size) {
@@ -2630,40 +2713,20 @@ static int resize_platform_label_table(struct net *net, size_t limit)
 			goto nolabels;
 	}
 
-	/* In case the predefined labels need to be populated */
 	if (limit > MPLS_LABEL_IPV4NULL) {
-		struct net_device *lo = net->loopback_dev;
-
-		rt0 = mpls_rt_alloc(1, lo->addr_len, 0);
+		rt0 = mpls_local_route(net, MPT_IPV4);
 		if (IS_ERR(rt0))
 			goto nort0;
-
-		rt0->rt_nh->nh_dev = lo;
-		netdev_hold(lo, &rt0->rt_nh->nh_dev_tracker, GFP_KERNEL);
-		rt0->rt_protocol = RTPROT_KERNEL;
-		rt0->rt_payload_type = MPT_IPV4;
-		rt0->rt_ttl_propagate = MPLS_TTL_PROP_DEFAULT;
-		rt0->rt_nh->nh_via_table = NEIGH_LINK_TABLE;
-		rt0->rt_nh->nh_via_alen = lo->addr_len;
-		memcpy(__mpls_nh_via(rt0, rt0->rt_nh), lo->dev_addr,
-		       lo->addr_len);
 	}
 	if (limit > MPLS_LABEL_IPV6NULL) {
-		struct net_device *lo = net->loopback_dev;
-
-		rt2 = mpls_rt_alloc(1, lo->addr_len, 0);
+		rt2 = mpls_local_route(net, MPT_IPV6);
 		if (IS_ERR(rt2))
 			goto nort2;
-
-		rt2->rt_nh->nh_dev = lo;
-		netdev_hold(lo, &rt2->rt_nh->nh_dev_tracker, GFP_KERNEL);
-		rt2->rt_protocol = RTPROT_KERNEL;
-		rt2->rt_payload_type = MPT_IPV6;
-		rt2->rt_ttl_propagate = MPLS_TTL_PROP_DEFAULT;
-		rt2->rt_nh->nh_via_table = NEIGH_LINK_TABLE;
-		rt2->rt_nh->nh_via_alen = lo->addr_len;
-		memcpy(__mpls_nh_via(rt2, rt2->rt_nh), lo->dev_addr,
-		       lo->addr_len);
+	}
+	if (limit > MPLS_LABEL_ENTROPY) {
+		rt7 = mpls_local_route(net, MPT_UNSPEC);
+		if (IS_ERR(rt7))
+			goto nort7;
 	}
 
 	mutex_lock(&net->mpls.platform_mutex);
@@ -2684,6 +2747,11 @@ static int resize_platform_label_table(struct net *net, size_t limit)
 	memcpy(labels, old, cp_size);
 
 	/* If needed set the predefined labels */
+	if (old_limit <= MPLS_LABEL_ENTROPY && limit > MPLS_LABEL_ENTROPY) {
+		RCU_INIT_POINTER(labels[MPLS_LABEL_ENTROPY], rt7);
+		rt7 = NULL;
+	}
+
 	if ((old_limit <= MPLS_LABEL_IPV6NULL) &&
 	    (limit > MPLS_LABEL_IPV6NULL)) {
 		RCU_INIT_POINTER(labels[MPLS_LABEL_IPV6NULL], rt2);
@@ -2706,6 +2774,7 @@ static int resize_platform_label_table(struct net *net, size_t limit)
 
 	mutex_unlock(&net->mpls.platform_mutex);
 
+	mpls_rt_free(rt7);
 	mpls_rt_free(rt2);
 	mpls_rt_free(rt0);
 
@@ -2715,6 +2784,8 @@ static int resize_platform_label_table(struct net *net, size_t limit)
 	}
 	return 0;
 
+nort7:
+	mpls_rt_free(rt2);
 nort2:
 	mpls_rt_free(rt0);
 nort0:

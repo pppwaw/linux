@@ -18,6 +18,16 @@ The router divides the hash space among usable nexthops. Equal weights
 keep the original modulo selection. Changes to membership or weights may
 move flows. Weights do not guarantee a particular byte rate.
 
+Entropy labels
+==============
+
+Provision an Entropy Label Indicator (ELI, label 7) and an entropy label
+(EL) only for a tunnel whose egress has advertised support. For example,
+use ``as 206/7/12345`` on an MPLS route. The EL is sent with TTL zero.
+An ELI or Extension Label (XL, label 15) must be followed by a value
+of at least 16 (RFC 6790 and RFC 9017). XL processing and capability
+negotiation are outside the forwarding path.
+
 /proc/sys/net/mpls/* Variables:
 ===============================
 
@@ -93,3 +103,14 @@ conf/<interface>/multipath_hash_policy - INTEGER
 	Policies 1 and 2 use the IP FIB hash seed when IP multipath is
 	enabled. Look through at most 30 labels. An entropy label ends
 	the search. Keep the label hash if no IP flow can be extracted.
+
+conf/<interface>/auto_entropy - BOOL
+	Replace the EL in a configured outgoing ELI/EL pair with a
+	flow-derived value. This uses policy 1 unless multipath_label_only
+	is set. No labels are inserted. Disabled by default.
+
+conf/<interface>/accept_eli - BOOL
+	Accept packets arriving with an ELI on top and remove the pair
+	locally. Enable only on an egress advertising entropy support
+	and implicit NULL. Disabled by default. Independently, PHP removes
+	an ELI/EL pair exposed by its own pop after nexthop selection.

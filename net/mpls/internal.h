@@ -22,6 +22,8 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
+	int				accept_eli;
+	int				auto_entropy;
 	int				multipath_label_only;
 	int				multipath_hash_policy;
 	struct net_device		*dev;
@@ -155,6 +157,7 @@ struct mpls_route { /* next hop label forwarding entry */
 	u16			rt_nh_sum;
 	u8			rt_nh_size;
 	u8			rt_via_offset;
+	bool			rt_has_eli;
 	struct mpls_nh		rt_nh[];
 };
 
@@ -163,6 +166,8 @@ struct mpls_path {
 	const struct mpls_route *rt;
 	const struct mpls_nh *nh;
 	struct mpls_entry_decoded dec;
+	u32 entropy;
+	u8 pop_bytes;
 };
 
 #define for_nexthops(rt) {						\
