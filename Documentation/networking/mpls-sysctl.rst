@@ -185,5 +185,10 @@ conf/<interface>/icmp - INTEGER
 	a 1280-byte IPv6 packet plus the outgoing labels. The router
 	never fragments IPv6 packets.
 
+	When space permits, Time Exceeded and IPv4 Fragmentation Needed
+	include the received MPLS label stack (RFC 4884 and RFC 4950).
+	This exposes the incoming labels to the sender. IPv6 Packet Too
+	Big reserves the full 32-bit field for the MTU.
+
 	The namespace ICMP budget applies to all replies. Time Exceeded
 	also uses the peer limit. Load mpls_gso to handle GSO packets.

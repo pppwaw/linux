@@ -45,7 +45,11 @@ void ip_icmp_error_rfc4884(const struct sk_buff *skb,
 #define ICMP_EXT_VERSION_2		2
 
 /* ICMP Extension Object Classes */
+#define ICMP_EXT_OBJ_CLASS_MPLS		1	/* RFC 4950 */
 #define ICMP_EXT_OBJ_CLASS_IIO		2	/* RFC 5837 */
+
+/* MPLS Label Stack Object - RFC 4950 */
+#define ICMP_EXT_CTYPE_MPLS_STACK	1
 
 /* Interface Information Object - RFC 5837 */
 enum {

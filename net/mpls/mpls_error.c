@@ -259,31 +259,58 @@ static bool mpls_reply6(struct sk_buff *reply, struct sk_buff *skb,
 }
 #endif
 
-static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
-		       unsigned int mtu, unsigned int limit)
+static void mpls_add_extension(struct sk_buff *reply,
+			       const struct mpls_shim_hdr *stack, int bytes)
 {
-	unsigned int len;
+	struct icmp_ext_hdr *ext = skb_put_zero(reply, sizeof(*ext));
+	struct icmp_extobj_hdr *obj = skb_put(reply, sizeof(*obj));
+
+	ext->version = ICMP_EXT_VERSION_2;
+	obj->length = htons(sizeof(*obj) + bytes);
+	obj->class_num = ICMP_EXT_OBJ_CLASS_MPLS;
+	obj->class_type = ICMP_EXT_CTYPE_MPLS_STACK;
+	skb_put_data(reply, stack, bytes);
+	ext->checksum = ip_compute_csum(ext, sizeof(*ext) + sizeof(*obj) + bytes);
+}
+
+static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
+		       unsigned int mtu, unsigned int limit,
+		       const struct mpls_shim_hdr *stack, int bytes)
+{
+	unsigned int ext = sizeof(struct icmp_ext_hdr) + sizeof(struct icmp_extobj_hdr) + bytes;
+	unsigned int unit = v6 ? 8 : 4;
+	unsigned int room, len, quoted;
 	struct icmphdr *icmp;
 	void *data;
 
 	if (limit < reply->len + sizeof(*icmp))
 		return false;
-	len = min(skb->len, limit - reply->len - (unsigned int)sizeof(*icmp));
+	room = limit - reply->len - sizeof(*icmp);
+	/* ICMPv6 Packet Too Big uses the entire length word for the MTU. */
+	if ((v6 && mtu) || room < ICMP_EXT_ORIG_DGRAM_MIN_LEN + ext)
+		ext = 0;
+	len = ext ? round_down(room - ext, unit) : room;
+	len = min(len, skb->len);
 	if (len < min_t(unsigned int, skb->len, v6 ? 48 : ip_hdrlen(skb) + 8))
 		return false;
-
+	quoted = ext ? max_t(unsigned int, ICMP_EXT_ORIG_DGRAM_MIN_LEN,
+			     round_up(len, unit)) : len;
 	skb_reset_transport_header(reply);
 	icmp = skb_put_zero(reply, sizeof(*icmp));
-	data = skb_put(reply, len);
+	data = skb_put_zero(reply, quoted);
 	if (skb_copy_bits(skb, 0, data, len))
 		return false;
+	if (ext)
+		mpls_add_extension(reply, stack, bytes);
 
-	len += sizeof(*icmp);
+	len = sizeof(*icmp) + quoted + ext;
 	if (v6) {
 		struct ipv6hdr *ip = ipv6_hdr(reply);
 
 		icmp->type = mtu ? ICMPV6_PKT_TOOBIG : ICMPV6_TIME_EXCEED;
 		icmp->un.gateway = htonl(mtu);
+		if (ext)
+			icmp->un.reserved[0] = quoted / 8;
 		ip->payload_len = htons(len);
 		icmp->checksum = csum_ipv6_magic(&ip->saddr, &ip->daddr, len,
 						 IPPROTO_ICMPV6, csum_partial(icmp, len, 0));
@@ -293,6 +320,8 @@ static bool mpls_quote(struct sk_buff *reply, struct sk_buff *skb, bool v6,
 		icmp->type = mtu ? ICMP_DEST_UNREACH : ICMP_TIME_EXCEEDED;
 		icmp->code = mtu ? ICMP_FRAG_NEEDED : ICMP_EXC_TTL;
 		icmp->un.frag.mtu = htons(mtu);
+		if (ext)
+			icmp->un.reserved[1] = quoted / 4;
 		icmp->checksum = ip_compute_csum(icmp, len);
 		ip->tot_len = htons(reply->len);
 		ip_send_check(ip);
@@ -345,7 +374,7 @@ static void mpls_send_error(struct sk_buff *skb, struct mpls_path *path,
 			goto drop;
 		limit = min(limit, dst_mtu(skb_dst(reply)));
 	}
-	if (!mpls_quote(reply, skb, v6, mtu, limit))
+	if (!mpls_quote(reply, skb, v6, mtu, limit, stack, bytes))
 		goto drop;
 	if (v6) {
 #if IS_ENABLED(CONFIG_IPV6)
