@@ -136,3 +136,12 @@ conf/<interface>/dscp_to_tc - list of 64 INTEGERs
 conf/<interface>/tc_to_dscp - list of 8 INTEGERs
 	Map incoming TC to a DSCP from 0 to 63 on IP pop, preserving ECN.
 	The value -1 preserves the IP DSCP (default for all entries).
+
+conf/<interface>/ecn - BOOL
+	Reserve the low TC bit for a congestion mark (RFC 5129).
+	Preserve it through remapping and propagate it to an exposed
+	label. At IP pop, set CE on ECN-capable traffic and drop a marked
+	Not-ECT packet. This does not implement queue marking.
+
+	Disabled by default. Enable only when all egress routers handle
+	ECN and the entire domain agrees on the marking convention.

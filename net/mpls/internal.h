@@ -22,6 +22,7 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
+	int				ecn;
 	int				use_dscp;
 	int				tc_map[8];
 	int				dscp_to_tc[64];
@@ -173,6 +174,7 @@ struct mpls_path {
 	u32 entropy;
 	u8 pop_bytes;
 	s8 dscp;
+	bool ecn;
 };
 
 #define for_nexthops(rt) {						\

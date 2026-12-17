@@ -357,6 +357,7 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 	struct net_device *out_dev = path->nh->nh_dev;
 	const struct mpls_nh *nh = path->nh;
 	const struct mpls_route *rt = path->rt;
+	bool marked = path->ecn && (dec.tc & 1);
 	unsigned int new_header_size;
 	struct mpls_shim_hdr *hdr;
 	unsigned int hh_len;
@@ -378,10 +379,14 @@ static enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 		if (dec.bos) {
 			if (!mpls_egress(skb, path))
 				return SKB_DROP_REASON_INVALID_PROTO;
+			if (marked && !INET_ECN_set_ce(skb))
+				return SKB_DROP_REASON_IP_TUNNEL_ECN;
 		} else {
 			if (!pskb_may_pull(skb, MPLS_HLEN))
 				return SKB_DROP_REASON_PKT_TOO_SMALL;
 			hdr = mpls_hdr(skb);
+			if (marked)
+				hdr->label_stack_entry |= htonl(BIT(MPLS_LS_TC_SHIFT));
 			if (mpls_propagate_ttl(path)) {
 				hdr->label_stack_entry &= ~htonl(MPLS_LS_TTL_MASK);
 				hdr->label_stack_entry |= htonl(dec.ttl);
@@ -505,8 +510,14 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		goto err;
 
 	path.dscp = READ_ONCE(mdev->tc_to_dscp[path.dec.tc]);
-	if (nh->nh_labels)
-		path.dec.tc = mpls_output_tc(skb, mdev, path.dec);
+	path.ecn = READ_ONCE(mdev->ecn);
+	if (nh->nh_labels) {
+		u8 tc = mpls_output_tc(skb, mdev, path.dec);
+
+		if (path.ecn)
+			tc = (tc & ~1) | (path.dec.tc & 1);
+		path.dec.tc = tc;
+	}
 
 	path.entropy = 0;
 	if (rt->rt_has_eli && READ_ONCE(mdev->auto_entropy)) {
@@ -1520,6 +1531,7 @@ static const struct ctl_table mpls_dev_table[] = {
 		.proc_handler	= mpls_conf_proc,
 		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
 	},
+	MPLS_CONF(ecn, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(use_dscp, SYSCTL_ZERO, SYSCTL_ONE),
 	MPLS_CONF(tc_map, SYSCTL_ZERO, &tc_max),
 	MPLS_CONF(dscp_to_tc, SYSCTL_ZERO, &tc_max),
