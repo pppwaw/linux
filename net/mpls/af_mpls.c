@@ -12,6 +12,8 @@
 #include <linux/nospec.h>
 #include <linux/vmalloc.h>
 #include <linux/percpu.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file_net.h>
 #include <net/gso.h>
 #include <net/ip.h>
 #include <net/dst.h>
@@ -28,8 +30,8 @@
 #include <net/rtnh.h>
 #include "internal.h"
 
-/* max memory we will use for mpls_route */
-#define MAX_MPLS_ROUTE_MEM	4096
+/* Keep the existing nexthop capacity when adding the stats pointer. */
+#define MAX_MPLS_ROUTE_MEM	(4096 + sizeof(void *))
 
 /* Maximum number of labels to look ahead at when selecting a path of
  * a multipath route
@@ -452,10 +454,42 @@ static bool mpls_pop_entropy(struct sk_buff *skb, struct mpls_path *path)
 	return true;
 }
 
+struct mpls_label_stats {
+	atomic64_t packets;
+	atomic64_t bytes;
+	atomic64_t ttl_expired;
+	atomic64_t mtu_exceeded;
+	atomic64_t no_nexthop;
+	atomic64_t drops;
+};
+
+static struct mpls_label_stats *mpls_label_account(struct mpls_route *rt,
+						   unsigned int len)
+{
+	struct mpls_label_stats *stats = READ_ONCE(rt->rt_stats);
+
+	if (!stats) {
+		struct mpls_label_stats *new;
+
+		new = kzalloc_obj(*new, GFP_NOWAIT);
+		if (!new)
+			return NULL;
+		/* Publish once. The route owns the counters until RCU free. */
+		if (try_cmpxchg(&rt->rt_stats, &stats, new))
+			stats = new;
+		else
+			kfree(new);
+	}
+	atomic64_inc(&stats->packets);
+	atomic64_add(len, &stats->bytes);
+	return stats;
+}
+
 static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 			struct packet_type *pt, struct net_device *orig_dev)
 {
 	enum skb_drop_reason reason = SKB_DROP_REASON_UNHANDLED_PROTO;
+	struct mpls_label_stats *stats = NULL;
 	struct net *net = dev_net_rcu(dev);
 	unsigned int new_header_size, mtu;
 	struct net_device *out_dev;
@@ -513,9 +547,13 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		goto drop;
 	}
 
+	if (READ_ONCE(mdev->label_stats))
+		stats = mpls_label_account(rt, skb->len);
 	nh = mpls_select_multipath(rt, skb, mdev);
 	if (!nh) {
 		reason = SKB_DROP_REASON_NO_TX_TARGET;
+		if (stats)
+			atomic64_inc(&stats->no_nexthop);
 		goto err;
 	}
 
@@ -559,11 +597,15 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	path.mtu = out_dev ? min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev)) : 0;
 	if (unlikely(path.dec.ttl <= 1)) {
 		reason = SKB_DROP_REASON_IP_TTL_EXCEEDED;
+		if (stats)
+			atomic64_inc(&stats->ttl_expired);
 		mpls_exception(skb, &path, READ_ONCE(mdev->icmp), 0);
 		goto err;
 	}
 	if (!mpls_output_possible(out_dev)) {
 		reason = SKB_DROP_REASON_DEV_READY;
+		if (stats)
+			atomic64_inc(&stats->no_nexthop);
 		goto tx_err;
 	}
 
@@ -575,6 +617,8 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	mtu = path.mtu > new_header_size ? path.mtu - new_header_size : 0;
 	if (unlikely(!mtu || mpls_pkt_too_big(skb, mtu))) {
 		reason = SKB_DROP_REASON_PKT_TOO_BIG;
+		if (stats)
+			atomic64_inc(&stats->mtu_exceeded);
 		if (!mtu || !mpls_exception(skb, &path, READ_ONCE(mdev->icmp), mtu))
 			goto tx_err;
 		consume_skb(skb);
@@ -596,6 +640,8 @@ tx_err:
 err:
 	MPLS_INC_STATS(mdev, rx_errors);
 drop:
+	if (stats)
+		atomic64_inc(&stats->drops);
 	kfree_skb_reason(skb, reason);
 	return NET_RX_DROP;
 }
@@ -665,6 +711,7 @@ static void mpls_rt_free_rcu(struct rcu_head *head)
 		netdev_put(nh->nh_dev, &nh->nh_dev_tracker);
 	} endfor_nexthops(rt);
 
+	kfree(rt->rt_stats);
 	kfree(rt);
 }
 
@@ -1552,6 +1599,7 @@ static const struct ctl_table mpls_dev_table[] = {
 		.proc_handler	= mpls_conf_proc,
 		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
 	},
+	MPLS_CONF(label_stats, SYSCTL_ZERO, SYSCTL_ONE),
 #if IS_ENABLED(CONFIG_INET)
 	MPLS_CONF(icmp, SYSCTL_ZERO, SYSCTL_TWO),
 #endif
@@ -1703,13 +1751,15 @@ static int mpls_ifdown(struct net_device *dev, int event)
 			}
 
 			if (nh_del) {
-				size_t size = sizeof(*rt) + rt->rt_nhn *
-					rt->rt_nh_size;
+				size_t bytes = rt->rt_nhn * rt->rt_nh_size;
 				struct mpls_route *orig = rt;
 
-				rt = kmemdup(orig, size, GFP_KERNEL);
+				/* The old route can still acquire counters. */
+				rt = kzalloc(sizeof(*rt) + bytes, GFP_KERNEL);
 				if (!rt)
 					return -ENOMEM;
+				memcpy(rt, orig, offsetof(struct mpls_route, rt_stats));
+				memcpy(rt->rt_nh, orig->rt_nh, bytes);
 			}
 		}
 
@@ -2932,6 +2982,78 @@ static const struct ctl_table mpls_table[] = {
 	},
 };
 
+struct mpls_iterator {
+	struct seq_net_private net;
+	struct mpls_route __rcu **table;
+	size_t count;
+	u32 label;
+};
+
+/* Position zero is the heading. The rest are indexed by label + 1. */
+static void *mpls_stats_find(struct seq_file *seq, loff_t *pos)
+{
+	struct mpls_iterator *iter = seq->private;
+
+	if (!*pos)
+		return SEQ_START_TOKEN;
+	for (; *pos <= iter->count; (*pos)++) {
+		struct mpls_label_stats *stats;
+		struct mpls_route *rt;
+
+		iter->label = *pos - 1;
+		rt = rcu_dereference(iter->table[iter->label]);
+		if (!rt)
+			continue;
+		stats = READ_ONCE(rt->rt_stats);
+		if (stats && atomic64_read(&stats->packets))
+			return stats;
+	}
+	return NULL;
+}
+
+static void *mpls_stats_start(struct seq_file *seq, loff_t *pos)
+{
+	struct mpls_iterator *iter = seq->private;
+
+	rcu_read_lock();
+	iter->table = mpls_platform_label_rcu(seq_file_net(seq), &iter->count);
+	return mpls_stats_find(seq, pos);
+}
+
+static void *mpls_stats_next(struct seq_file *seq, void *v, loff_t *pos)
+{
+	++*pos;
+	return mpls_stats_find(seq, pos);
+}
+
+static void mpls_stats_stop(struct seq_file *seq, void *v)
+{
+	rcu_read_unlock();
+}
+
+static int mpls_stats_show(struct seq_file *seq, void *v)
+{
+	struct mpls_iterator *iter = seq->private;
+	struct mpls_label_stats *s = v;
+
+	if (v == SEQ_START_TOKEN)
+		seq_puts(seq, "label packets bytes ttl_expired mtu_exceeded no_nexthop drops\n");
+	else
+		seq_printf(seq, "%u %lld %lld %lld %lld %lld %lld\n",
+			   iter->label, atomic64_read(&s->packets),
+			   atomic64_read(&s->bytes), atomic64_read(&s->ttl_expired),
+			   atomic64_read(&s->mtu_exceeded), atomic64_read(&s->no_nexthop),
+			   atomic64_read(&s->drops));
+	return 0;
+}
+
+static const struct seq_operations mpls_stats_ops = {
+	.start = mpls_stats_start,
+	.next = mpls_stats_next,
+	.stop = mpls_stats_stop,
+	.show = mpls_stats_show,
+};
+
 static __net_init int mpls_net_init(struct net *net)
 {
 	size_t table_size = ARRAY_SIZE(mpls_table);
@@ -2958,18 +3080,26 @@ static __net_init int mpls_net_init(struct net *net)
 
 	net->mpls.ctl = register_net_sysctl_sz(net, "net/mpls", table,
 					       table_size);
-	if (net->mpls.ctl == NULL) {
-		kfree(table);
-		return -ENOMEM;
+	if (!net->mpls.ctl)
+		goto free;
+
+	if (!proc_create_net("mpls_labels", 0400, net->proc_net, &mpls_stats_ops,
+			     sizeof(struct mpls_iterator))) {
+		unregister_net_sysctl_table(net->mpls.ctl);
+		goto free;
 	}
 
 	return 0;
+free:
+	kfree(table);
+	return -ENOMEM;
 }
 
 static __net_exit void mpls_net_pre_exit(struct net *net)
 {
 	const struct ctl_table *table;
 
+	remove_proc_entry("mpls_labels", net->proc_net);
 	table = net->mpls.ctl->ctl_table_arg;
 	unregister_net_sysctl_table(net->mpls.ctl);
 	kfree(table);

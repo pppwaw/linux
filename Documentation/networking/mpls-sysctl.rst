@@ -192,3 +192,20 @@ conf/<interface>/icmp - INTEGER
 
 	The namespace ICMP budget applies to all replies. Time Exceeded
 	also uses the peer limit. Load mpls_gso to handle GSO packets.
+
+conf/<interface>/label_stats - BOOLEAN
+	Collect counters for matching incoming labels. Disabled by default.
+	Read /proc/net/mpls_labels as root in the relevant network namespace.
+	Each row aggregates all enabled inputs for the current label route.
+
+	* packets and bytes count incoming skbs including labels, before GSO
+	  segmentation or fragmentation.
+	* ttl_expired and mtu_exceeded count exceptions, including packets
+	  subsequently fragmented.
+	* no_nexthop counts missing or unusable nexthops for a known label.
+	* drops counts discards before handoff, including packets that
+	  triggered ICMP. Successfully fragmented packets are excluded.
+
+	Disabling collection preserves existing values. Replacing or deleting
+	the route resets them. Counters are allocated on first use. Allocation
+	failure skips accounting for the packet without affecting forwarding.

@@ -22,6 +22,7 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
+	int				label_stats;
 	int				icmp;
 	int				ecn;
 	int				use_dscp;
@@ -165,6 +166,7 @@ struct mpls_route { /* next hop label forwarding entry */
 	u8			rt_via_offset;
 	bool			rt_has_eli;
 	u32			rt_mtu;
+	struct mpls_label_stats	*rt_stats;
 	struct mpls_nh		rt_nh[];
 };
 
