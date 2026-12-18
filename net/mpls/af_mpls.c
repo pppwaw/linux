@@ -30,8 +30,8 @@
 #include <net/rtnh.h>
 #include "internal.h"
 
-/* Keep the existing nexthop capacity when adding the stats pointer. */
-#define MAX_MPLS_ROUTE_MEM	(4096 + sizeof(void *))
+/* Preserve the limit on native route and nexthop storage. */
+#define MAX_MPLS_ROUTE_MEM	4096
 
 /* Maximum number of labels to look ahead at when selecting a path of
  * a multipath route
@@ -261,12 +261,12 @@ static struct mpls_nh *mpls_get_nexthop(struct mpls_route *rt, u8 index)
 static unsigned int mpls_nh_weight(const struct mpls_route *rt,
 				   const struct mpls_nh *nh)
 {
-	return rt->rt_weighted ? nh->nh_hops + 1 : 1;
+	return mpls_route_ext(rt)->weighted ? nh->nh_reserved1 + 1 : 1;
 }
 
 static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
 						   struct sk_buff *skb,
-						   const struct mpls_dev *mdev)
+						   const struct mpls_dev_ext *mdev)
 {
 	int policy, nh_index;
 	bool label_only;
@@ -276,7 +276,7 @@ static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
 	if (rt->rt_nhn == 1)
 		return rt->rt_nh;
 
-	total = READ_ONCE(rt->rt_nh_sum);
+	total = READ_ONCE(mpls_route_ext(rt)->nh_sum);
 	if (!total)
 		return NULL;
 
@@ -284,11 +284,11 @@ static const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
 	policy = label_only ? 0 : READ_ONCE(mdev->multipath_hash_policy);
 	hash = mpls_multipath_hash(skb, label_only, policy);
 	/* Match the midpoint rounding of the IP FIB's 31-bit hash. */
-	if (rt->rt_weighted || policy)
+	if (mpls_route_ext(rt)->weighted || policy)
 		nh_index = reciprocal_scale(hash | 1, total);
 	else
 		nh_index = hash % total;
-	if (!rt->rt_weighted && total == rt->rt_nhn)
+	if (!mpls_route_ext(rt)->weighted && total == rt->rt_nhn)
 		return mpls_get_nexthop(rt, nh_index);
 
 	for_nexthops(rt) {
@@ -466,7 +466,7 @@ struct mpls_label_stats {
 static struct mpls_label_stats *mpls_label_account(struct mpls_route *rt,
 						   unsigned int len)
 {
-	struct mpls_label_stats *stats = READ_ONCE(rt->rt_stats);
+	struct mpls_label_stats *stats = READ_ONCE(mpls_route_ext(rt)->stats);
 
 	if (!stats) {
 		struct mpls_label_stats *new;
@@ -475,7 +475,7 @@ static struct mpls_label_stats *mpls_label_account(struct mpls_route *rt,
 		if (!new)
 			return NULL;
 		/* Publish once. The route owns the counters until RCU free. */
-		if (try_cmpxchg(&rt->rt_stats, &stats, new))
+		if (try_cmpxchg(&mpls_route_ext(rt)->stats, &stats, new))
 			stats = new;
 		else
 			kfree(new);
@@ -490,6 +490,7 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 {
 	enum skb_drop_reason reason = SKB_DROP_REASON_UNHANDLED_PROTO;
 	struct mpls_label_stats *stats = NULL;
+	struct mpls_dev_ext *ext;
 	struct net *net = dev_net_rcu(dev);
 	unsigned int new_header_size, mtu;
 	struct net_device *out_dev;
@@ -532,12 +533,14 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 
 	skb_dst_drop(skb);
 
+	ext = container_of(mdev, struct mpls_dev_ext, base);
+
 	/* Read and decode the label */
 	hdr = mpls_hdr(skb);
 	path.dec = mpls_entry_decode(hdr);
 	reason = SKB_DROP_REASON_INVALID_PROTO;
 	if (unlikely(path.dec.label == MPLS_LABEL_ENTROPY) &&
-	    (path.dec.bos || !READ_ONCE(mdev->accept_eli)))
+	    (path.dec.bos || !READ_ONCE(ext->accept_eli)))
 		goto err;
 
 	rt = mpls_route_input_rcu(net, path.dec.label);
@@ -547,9 +550,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		goto drop;
 	}
 
-	if (READ_ONCE(mdev->label_stats))
+	if (READ_ONCE(ext->label_stats))
 		stats = mpls_label_account(rt, skb->len);
-	nh = mpls_select_multipath(rt, skb, mdev);
+	nh = mpls_select_multipath(rt, skb, ext);
 	if (!nh) {
 		reason = SKB_DROP_REASON_NO_TX_TARGET;
 		if (stats)
@@ -557,10 +560,10 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		goto err;
 	}
 
-	path.dscp = READ_ONCE(mdev->tc_to_dscp[path.dec.tc]);
-	path.ecn = READ_ONCE(mdev->ecn);
+	path.dscp = READ_ONCE(ext->tc_to_dscp[path.dec.tc]);
+	path.ecn = READ_ONCE(ext->ecn);
 	if (nh->nh_labels) {
-		u8 tc = mpls_output_tc(skb, mdev, path.dec);
+		u8 tc = mpls_output_tc(skb, ext, path.dec);
 
 		if (path.ecn)
 			tc = (tc & ~1) | (path.dec.tc & 1);
@@ -568,10 +571,10 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	}
 
 	path.entropy = 0;
-	if (rt->rt_has_eli && READ_ONCE(mdev->auto_entropy)) {
+	if (mpls_route_ext(rt)->has_eli && READ_ONCE(ext->auto_entropy)) {
 		u32 hash;
 
-		hash = mpls_multipath_hash(skb, READ_ONCE(mdev->multipath_label_only), 1);
+		hash = mpls_multipath_hash(skb, READ_ONCE(ext->multipath_label_only), 1);
 		path.entropy = MPLS_LABEL_FIRST_UNRESERVED +
 			reciprocal_scale(hash, BIT(20) - MPLS_LABEL_FIRST_UNRESERVED);
 	}
@@ -594,12 +597,12 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	path.rt = rt;
 	path.nh = nh;
 	out_dev = nh->nh_dev;
-	path.mtu = out_dev ? min_not_zero(rt->rt_mtu, mpls_dev_mtu(out_dev)) : 0;
+	path.mtu = out_dev ? min_not_zero(mpls_route_ext(rt)->mtu, mpls_dev_mtu(out_dev)) : 0;
 	if (unlikely(path.dec.ttl <= 1)) {
 		reason = SKB_DROP_REASON_IP_TTL_EXCEEDED;
 		if (stats)
 			atomic64_inc(&stats->ttl_expired);
-		mpls_exception(skb, &path, READ_ONCE(mdev->icmp), 0);
+		mpls_exception(skb, &path, READ_ONCE(ext->icmp), 0);
 		goto err;
 	}
 	if (!mpls_output_possible(out_dev)) {
@@ -619,7 +622,7 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		reason = SKB_DROP_REASON_PKT_TOO_BIG;
 		if (stats)
 			atomic64_inc(&stats->mtu_exceeded);
-		if (!mtu || !mpls_exception(skb, &path, READ_ONCE(mdev->icmp), mtu))
+		if (!mtu || !mpls_exception(skb, &path, READ_ONCE(ext->icmp), mtu))
 			goto tx_err;
 		consume_skb(skb);
 		return NET_RX_SUCCESS;
@@ -682,6 +685,7 @@ struct mpls_route_config {
 static struct mpls_route *mpls_rt_alloc(u8 num_nh, u8 max_alen, u8 max_labels)
 {
 	u8 nh_size = MPLS_NH_SIZE(max_labels, max_alen);
+	struct mpls_route_ext *ext;
 	struct mpls_route *rt;
 	size_t size;
 
@@ -689,12 +693,13 @@ static struct mpls_route *mpls_rt_alloc(u8 num_nh, u8 max_alen, u8 max_labels)
 	if (size > MAX_MPLS_ROUTE_MEM)
 		return ERR_PTR(-EINVAL);
 
-	rt = kzalloc(size, GFP_KERNEL);
-	if (!rt)
+	ext = kzalloc(sizeof(*ext) + num_nh * nh_size, GFP_KERNEL);
+	if (!ext)
 		return ERR_PTR(-ENOMEM);
 
+	ext->nh_sum = num_nh;
+	rt = &ext->route;
 	rt->rt_nhn = num_nh;
-	rt->rt_nh_sum = num_nh;
 	rt->rt_nh_size = nh_size;
 	rt->rt_via_offset = MPLS_NH_VIA_OFF(max_labels);
 
@@ -711,8 +716,8 @@ static void mpls_rt_free_rcu(struct rcu_head *head)
 		netdev_put(nh->nh_dev, &nh->nh_dev_tracker);
 	} endfor_nexthops(rt);
 
-	kfree(rt->rt_stats);
-	kfree(rt);
+	kfree(mpls_route_ext(rt)->stats);
+	kfree(mpls_route_ext(rt));
 }
 
 static void mpls_rt_free(struct mpls_route *rt)
@@ -970,7 +975,7 @@ static int mpls_nh_build_from_cfg(struct mpls_route_config *cfg,
 		goto errout;
 
 	if (nh->nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
-		rt->rt_nh_sum = 0;
+		mpls_route_ext(rt)->nh_sum = 0;
 
 	return 0;
 
@@ -1086,9 +1091,10 @@ static int mpls_nh_build_multi(struct mpls_route_config *cfg,
 
 		if (rtnh->rtnh_flags)
 			goto errout;
-		nh->nh_hops = rtnh->rtnh_hops;
-		if (nh->nh_hops != rt->rt_nh->nh_hops)
-			rt->rt_weighted = true;
+		/* Store weight - 1 in the existing spare byte. */
+		nh->nh_reserved1 = rtnh->rtnh_hops;
+		if (nh->nh_reserved1 != rt->rt_nh->nh_reserved1)
+			mpls_route_ext(rt)->weighted = true;
 
 		attrlen = rtnh_attrlen(rtnh);
 		if (attrlen > 0) {
@@ -1105,17 +1111,17 @@ static int mpls_nh_build_multi(struct mpls_route_config *cfg,
 			goto errout;
 
 		if (nh->nh_flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN))
-			rt->rt_nh_sum--;
+			mpls_route_ext(rt)->nh_sum--;
 		else
-			weight += nh->nh_hops + 1;
+			weight += nh->nh_reserved1 + 1;
 
 		rtnh = rtnh_next(rtnh, &remaining);
 		nhs++;
 	} endfor_nexthops(rt);
 
 	/* At most 255 nexthops of weight 256 fit in a u16. */
-	if (rt->rt_weighted)
-		rt->rt_nh_sum = weight;
+	if (mpls_route_ext(rt)->weighted)
+		mpls_route_ext(rt)->nh_sum = weight;
 	rt->rt_nhn = nhs;
 
 	return 0;
@@ -1214,7 +1220,7 @@ static int mpls_route_add(struct mpls_route_config *cfg,
 	rt->rt_protocol = cfg->rc_protocol;
 	rt->rt_payload_type = cfg->rc_payload_type;
 	rt->rt_ttl_propagate = cfg->rc_ttl_propagate;
-	rt->rt_mtu = cfg->rc_mtu;
+	mpls_route_ext(rt)->mtu = cfg->rc_mtu;
 
 	if (cfg->rc_mp)
 		err = mpls_nh_build_multi(cfg, rt, max_labels, extack);
@@ -1228,7 +1234,7 @@ static int mpls_route_add(struct mpls_route_config *cfg,
 
 		for (i = 0; i < nh->nh_labels; i++)
 			if (nh->nh_label[i] == MPLS_LABEL_ENTROPY)
-				rt->rt_has_eli = true;
+				mpls_route_ext(rt)->has_eli = true;
 	} endfor_nexthops(rt);
 
 	mpls_route_update(net, index, rt, &cfg->rc_nlinfo);
@@ -1554,7 +1560,7 @@ static int mpls_netconf_dump_devconf(struct sk_buff *skb,
 }
 
 #define MPLS_PERDEV_SYSCTL_OFFSET(field)	\
-	(&((struct mpls_dev *)0)->field)
+	(&((struct mpls_dev_ext *)0)->field)
 
 static int mpls_conf_proc(const struct ctl_table *ctl, int write,
 			  void *buffer, size_t *lenp, loff_t *ppos)
@@ -1584,7 +1590,7 @@ static int dscp_max = 63;
 #define MPLS_CONF(field, lo, hi) {				\
 	.procname	= #field,				\
 	.data		= MPLS_PERDEV_SYSCTL_OFFSET(field),	\
-	.maxlen		= sizeof_field(struct mpls_dev, field),	\
+	.maxlen		= sizeof_field(struct mpls_dev_ext, field),	\
 	.mode		= 0644,					\
 	.proc_handler	= proc_dointvec_minmax,			\
 	.extra1		= lo,					\
@@ -1597,7 +1603,7 @@ static const struct ctl_table mpls_dev_table[] = {
 		.maxlen		= sizeof(int),
 		.mode		= 0644,
 		.proc_handler	= mpls_conf_proc,
-		.data		= MPLS_PERDEV_SYSCTL_OFFSET(input_enabled),
+		.data		= MPLS_PERDEV_SYSCTL_OFFSET(base.input_enabled),
 	},
 	MPLS_CONF(label_stats, SYSCTL_ZERO, SYSCTL_ONE),
 #if IS_ENABLED(CONFIG_INET)
@@ -1620,6 +1626,7 @@ static int mpls_dev_sysctl_register(struct net_device *dev,
 	char path[sizeof("net/mpls/conf/") + IFNAMSIZ];
 	size_t table_size = ARRAY_SIZE(mpls_dev_table);
 	struct net *net = dev_net(dev);
+	struct mpls_dev_ext *ext = container_of(mdev, struct mpls_dev_ext, base);
 	struct ctl_table *table;
 	int i;
 
@@ -1627,11 +1634,9 @@ static int mpls_dev_sysctl_register(struct net_device *dev,
 	if (!table)
 		goto out;
 
-	/* Table data contains only offsets relative to the base of
-	 * the mdev at this point, so make them absolute.
-	 */
+	/* Resolve offsets relative to the full per-device allocation. */
 	for (i = 0; i < table_size; i++) {
-		table[i].data = (char *)mdev + (uintptr_t)table[i].data;
+		table[i].data = (char *)ext + (uintptr_t)table[i].data;
 		if (table[i].proc_handler == mpls_conf_proc) {
 			table[i].extra1 = mdev;
 			table[i].extra2 = net;
@@ -1672,13 +1677,15 @@ static void mpls_dev_sysctl_unregister(struct net_device *dev,
 
 static struct mpls_dev *mpls_add_dev(struct net_device *dev)
 {
+	struct mpls_dev_ext *ext;
 	struct mpls_dev *mdev;
 	int err = -ENOMEM;
 	int i;
 
-	mdev = kzalloc_obj(*mdev);
-	if (!mdev)
+	ext = kzalloc_obj(*ext);
+	if (!ext)
 		return ERR_PTR(err);
+	mdev = &ext->base;
 
 	mdev->stats = alloc_percpu(struct mpls_pcpu_stats);
 	if (!mdev->stats)
@@ -1691,11 +1698,11 @@ static struct mpls_dev *mpls_add_dev(struct net_device *dev)
 		u64_stats_init(&mpls_stats->syncp);
 	}
 
-	for (i = 0; i < ARRAY_SIZE(mdev->tc_to_dscp); i++)
-		mdev->tc_to_dscp[i] = -1;
-	for (i = 0; i < ARRAY_SIZE(mdev->dscp_to_tc); i++)
-		mdev->dscp_to_tc[i] = i >> 3;
-	mdev->multipath_label_only = 1;
+	for (i = 0; i < ARRAY_SIZE(ext->tc_to_dscp); i++)
+		ext->tc_to_dscp[i] = -1;
+	for (i = 0; i < ARRAY_SIZE(ext->dscp_to_tc); i++)
+		ext->dscp_to_tc[i] = i >> 3;
+	ext->multipath_label_only = 1;
 	mdev->dev = dev;
 
 	err = mpls_dev_sysctl_register(dev, mdev);
@@ -1708,7 +1715,7 @@ static struct mpls_dev *mpls_add_dev(struct net_device *dev)
 
 free:
 	free_percpu(mdev->stats);
-	kfree(mdev);
+	kfree(ext);
 	return ERR_PTR(err);
 }
 
@@ -1717,7 +1724,7 @@ static void mpls_dev_destroy_rcu(struct rcu_head *head)
 	struct mpls_dev *mdev = container_of(head, struct mpls_dev, rcu);
 
 	free_percpu(mdev->stats);
-	kfree(mdev);
+	kfree(container_of(mdev, struct mpls_dev_ext, base));
 }
 
 static int mpls_ifdown(struct net_device *dev, int event)
@@ -1752,14 +1759,16 @@ static int mpls_ifdown(struct net_device *dev, int event)
 
 			if (nh_del) {
 				size_t bytes = rt->rt_nhn * rt->rt_nh_size;
-				struct mpls_route *orig = rt;
+				struct mpls_route_ext *copy;
 
 				/* The old route can still acquire counters. */
-				rt = kzalloc(sizeof(*rt) + bytes, GFP_KERNEL);
-				if (!rt)
+				copy = kzalloc(sizeof(*copy) + bytes, GFP_KERNEL);
+				if (!copy)
 					return -ENOMEM;
-				memcpy(rt, orig, offsetof(struct mpls_route, rt_stats));
-				memcpy(rt->rt_nh, orig->rt_nh, bytes);
+				memcpy(copy, mpls_route_ext(rt),
+				       offsetof(struct mpls_route_ext, stats));
+				memcpy(&copy->route, rt, sizeof(*rt) + bytes);
+				rt = &copy->route;
 			}
 		}
 
@@ -1792,7 +1801,7 @@ next:
 				total += mpls_nh_weight(rt, nh);
 		} endfor_nexthops(rt);
 
-		WRITE_ONCE(rt->rt_nh_sum, total);
+		WRITE_ONCE(mpls_route_ext(rt)->nh_sum, total);
 
 		if (nh_del)
 			mpls_route_update(net, index, rt, NULL);
@@ -1825,7 +1834,7 @@ static void mpls_ifup(struct net_device *dev, unsigned int flags)
 				total += mpls_nh_weight(rt, nh);
 		} endfor_nexthops(rt);
 
-		WRITE_ONCE(rt->rt_nh_sum, total);
+		WRITE_ONCE(mpls_route_ext(rt)->nh_sum, total);
 	}
 }
 
@@ -2255,9 +2264,9 @@ out:
 
 static int mpls_put_mtu(struct sk_buff *skb, const struct mpls_route *rt)
 {
-	u32 metrics[RTAX_MAX] = { [RTAX_MTU - 1] = rt->rt_mtu };
+	u32 metrics[RTAX_MAX] = { [RTAX_MTU - 1] = mpls_route_ext(rt)->mtu };
 
-	return rt->rt_mtu ? rtnetlink_put_metrics(skb, metrics) : 0;
+	return mpls_route_ext(rt)->mtu ? rtnetlink_put_metrics(skb, metrics) : 0;
 }
 
 static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
@@ -2294,7 +2303,7 @@ static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
 			       ttl_propagate))
 			goto nla_put_failure;
 	}
-	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_hops) {
+	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_reserved1) {
 		const struct mpls_nh *nh = rt->rt_nh;
 
 		if (nh->nh_labels &&
@@ -2333,7 +2342,7 @@ static int mpls_dump_route(struct sk_buff *skb, u32 portid, u32 seq, int event,
 
 			rtnh->rtnh_ifindex = dev->ifindex;
 			rtnh->rtnh_flags = 0;
-			rtnh->rtnh_hops = nh->nh_hops;
+			rtnh->rtnh_hops = nh->nh_reserved1;
 			if (nh->nh_flags & RTNH_F_LINKDOWN) {
 				rtnh->rtnh_flags |= RTNH_F_LINKDOWN;
 				linkdown++;
@@ -2524,10 +2533,10 @@ static inline size_t lfib_nlmsg_size(struct mpls_route *rt)
 		+ nla_total_size(4)			/* RTA_DST */
 		+ nla_total_size(1);			/* RTA_TTL_PROPAGATE */
 
-	if (rt->rt_mtu)
+	if (mpls_route_ext(rt)->mtu)
 		payload += nla_total_size(nla_total_size(sizeof(u32)));
 
-	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_hops) {
+	if (rt->rt_nhn == 1 && !rt->rt_nh->nh_reserved1) {
 		struct mpls_nh *nh = rt->rt_nh;
 
 		if (nh->nh_dev)
@@ -3004,7 +3013,7 @@ static void *mpls_stats_find(struct seq_file *seq, loff_t *pos)
 		rt = rcu_dereference(iter->table[iter->label]);
 		if (!rt)
 			continue;
-		stats = READ_ONCE(rt->rt_stats);
+		stats = READ_ONCE(mpls_route_ext(rt)->stats);
 		if (stats && atomic64_read(&stats->packets))
 			return stats;
 	}

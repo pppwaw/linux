@@ -22,22 +22,27 @@ struct mpls_pcpu_stats {
 
 struct mpls_dev {
 	int				input_enabled;
-	int				label_stats;
-	int				icmp;
-	int				ecn;
-	int				use_dscp;
-	int				tc_map[8];
-	int				dscp_to_tc[64];
-	int				tc_to_dscp[8];
-	int				accept_eli;
-	int				auto_entropy;
-	int				multipath_label_only;
-	int				multipath_hash_policy;
 	struct net_device		*dev;
 	struct mpls_pcpu_stats __percpu	*stats;
 
 	struct ctl_table_header		*sysctl;
 	struct rcu_head			rcu;
+};
+
+/* dev->mpls_ptr points at the native part of this allocation. */
+struct mpls_dev_ext {
+	struct mpls_dev		base;
+	int			label_stats;
+	int			icmp;
+	int			ecn;
+	int			use_dscp;
+	int			tc_map[8];
+	int			dscp_to_tc[64];
+	int			tc_to_dscp[8];
+	int			accept_eli;
+	int			auto_entropy;
+	int			multipath_label_only;
+	int			multipath_hash_policy;
 };
 
 #if BITS_PER_LONG == 32
@@ -108,7 +113,7 @@ struct mpls_nh { /* next hop label forwarding entry */
 	u8			nh_labels;
 	u8			nh_via_alen;
 	u8			nh_via_table;
-	u8			nh_hops;	/* rtnh_hops encodes weight - 1 */
+	u8			nh_reserved1;
 
 	u32			nh_label[];
 };
@@ -159,16 +164,25 @@ struct mpls_route { /* next hop label forwarding entry */
 	u8			rt_max_alen;
 	u8			rt_ttl_propagate;
 	u8			rt_nhn;
-	bool			rt_weighted;
-	/* Sum of live weights, updated by netdevice events. */
-	u16			rt_nh_sum;
+	/* Native ABI slot. The router counts live weight in mpls_route_ext. */
+	u8			rt_nhn_alive;
 	u8			rt_nh_size;
 	u8			rt_via_offset;
-	bool			rt_has_eli;
-	u32			rt_mtu;
-	struct mpls_label_stats	*rt_stats;
+	u8			rt_reserved1;
 	struct mpls_nh		rt_nh[];
 };
+
+/* Keep the variable-length array of nexthops last. */
+struct mpls_route_ext {
+	u32			mtu;
+	u16			nh_sum;
+	bool			weighted;
+	bool			has_eli;
+	struct mpls_label_stats	*stats;
+	struct mpls_route	route;
+};
+
+#define mpls_route_ext(rt) container_of_const(rt, struct mpls_route_ext, route)
 
 struct mpls_path {
 	struct net *net;
@@ -238,7 +252,7 @@ static inline bool mpls_exception(struct sk_buff *skb, struct mpls_path *path,
 }
 #endif
 
-u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev *mdev,
+u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev_ext *mdev,
 		  struct mpls_entry_decoded top);
 u32 mpls_flow_hash(const struct sk_buff *skb, unsigned int offset,
 		   u32 fallback, int policy);

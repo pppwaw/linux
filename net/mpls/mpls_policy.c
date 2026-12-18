@@ -70,7 +70,7 @@ u32 mpls_flow_hash(const struct sk_buff *skb, unsigned int offset,
 	return fib_multipath_hash_from_keys(dev_net_rcu(skb->dev), &hash_keys);
 }
 
-u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev *mdev,
+u8 mpls_output_tc(const struct sk_buff *skb, const struct mpls_dev_ext *mdev,
 		  struct mpls_entry_decoded top)
 {
 	struct mpls_entry_decoded dec = top;
