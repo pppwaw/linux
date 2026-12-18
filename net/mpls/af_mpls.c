@@ -312,22 +312,27 @@ static bool mpls_propagate_ttl(const struct mpls_path *path)
 		READ_ONCE(path->net->mpls.ip_ttl_propagate));
 }
 
-static bool mpls_egress(struct sk_buff *skb, const struct mpls_path *path)
+static enum skb_drop_reason mpls_egress(struct sk_buff *skb,
+					const struct mpls_path *path)
 {
 	u8 type = path->rt->rt_payload_type;
+	enum skb_drop_reason reason;
 	struct iphdr *iph;
 
-	if (!pskb_may_pull(skb, sizeof(*iph)))
-		return false;
+	reason = pskb_may_pull_reason(skb, sizeof(*iph));
+	if (reason)
+		return reason;
 
 	iph = ip_hdr(skb);
 	if (type != MPT_UNSPEC && type != iph->version)
-		return false;
+		return SKB_DROP_REASON_INVALID_PROTO;
 
 	switch (iph->version) {
 	case MPT_IPV4:
-		if (iph->ihl < 5 || iph->ihl * 4 > skb->len)
-			return false;
+		if (iph->ihl < 5)
+			return SKB_DROP_REASON_IP_INHDR;
+		if (iph->ihl * 4 > skb->len)
+			return SKB_DROP_REASON_PKT_TOO_SMALL;
 		skb->protocol = htons(ETH_P_IP);
 		if (path->dscp >= 0)
 			ipv4_change_dsfield(iph, INET_ECN_MASK, path->dscp << 2);
@@ -336,18 +341,19 @@ static bool mpls_egress(struct sk_buff *skb, const struct mpls_path *path)
 				      htons(path->dec.ttl << 8));
 			iph->ttl = path->dec.ttl;
 		}
-		return true;
+		return SKB_NOT_DROPPED_YET;
 	case MPT_IPV6:
-		if (!pskb_may_pull(skb, sizeof(struct ipv6hdr)))
-			return false;
+		reason = pskb_may_pull_reason(skb, sizeof(struct ipv6hdr));
+		if (reason)
+			return reason;
 		skb->protocol = htons(ETH_P_IPV6);
 		if (path->dscp >= 0)
 			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK, path->dscp << 2);
 		if (mpls_propagate_ttl(path))
 			ipv6_hdr(skb)->hop_limit = path->dec.ttl;
-		return true;
+		return SKB_NOT_DROPPED_YET;
 	default:
-		return false;
+		return SKB_DROP_REASON_INVALID_PROTO;
 	}
 }
 
@@ -378,14 +384,18 @@ enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 	skb->protocol = htons(ETH_P_MPLS_UC);
 
 	if (!new_header_size) {
+		enum skb_drop_reason reason;
+
 		if (dec.bos) {
-			if (!mpls_egress(skb, path))
-				return SKB_DROP_REASON_INVALID_PROTO;
+			reason = mpls_egress(skb, path);
+			if (reason)
+				return reason;
 			if (marked && !INET_ECN_set_ce(skb))
 				return SKB_DROP_REASON_IP_TUNNEL_ECN;
 		} else {
-			if (!pskb_may_pull(skb, MPLS_HLEN))
-				return SKB_DROP_REASON_PKT_TOO_SMALL;
+			reason = pskb_may_pull_reason(skb, MPLS_HLEN);
+			if (reason)
+				return reason;
 			hdr = mpls_hdr(skb);
 			if (marked)
 				hdr->label_stack_entry |= htonl(BIT(MPLS_LS_TC_SHIFT));
@@ -433,25 +443,31 @@ enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 }
 
 /* Select the nexthop before stripping a newly exposed ELI (RFC 6790). */
-static bool mpls_pop_entropy(struct sk_buff *skb, struct mpls_path *path)
+static enum skb_drop_reason mpls_pop_entropy(struct sk_buff *skb,
+					     struct mpls_path *path)
 {
 	struct mpls_entry_decoded eli, el;
+	enum skb_drop_reason reason;
 
-	if (!pskb_may_pull(skb, MPLS_HLEN))
-		return false;
+	reason = pskb_may_pull_reason(skb, MPLS_HLEN);
+	if (reason)
+		return reason;
 	eli = mpls_entry_decode(mpls_hdr(skb));
 	if (eli.label != MPLS_LABEL_ENTROPY)
-		return true;
-	if (eli.bos || !pskb_may_pull(skb, 2 * MPLS_HLEN))
-		return false;
+		return SKB_NOT_DROPPED_YET;
+	if (eli.bos)
+		return SKB_DROP_REASON_INVALID_PROTO;
+	reason = pskb_may_pull_reason(skb, 2 * MPLS_HLEN);
+	if (reason)
+		return reason;
 	el = mpls_entry_decode(mpls_hdr(skb) + 1);
 	if (el.label < MPLS_LABEL_FIRST_UNRESERVED)
-		return false;
+		return SKB_DROP_REASON_INVALID_PROTO;
 	path->dec.bos = el.bos;
 	path->pop_bytes += 2 * MPLS_HLEN;
 	skb_pull(skb, 2 * MPLS_HLEN);
 	skb_reset_network_header(skb);
-	return true;
+	return SKB_NOT_DROPPED_YET;
 }
 
 struct mpls_label_stats {
@@ -526,10 +542,9 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 		goto err;
 	}
 
-	if (!pskb_may_pull(skb, sizeof(*hdr))) {
-		reason = SKB_DROP_REASON_PKT_TOO_SMALL;
+	reason = pskb_may_pull_reason(skb, sizeof(*hdr));
+	if (reason)
 		goto err;
-	}
 
 	skb_dst_drop(skb);
 
@@ -583,13 +598,18 @@ static int mpls_forward(struct sk_buff *skb, struct net_device *dev,
 	path.pop_bytes = path.dec.label == MPLS_LABEL_ENTROPY ? 0 : MPLS_HLEN;
 	skb_pull(skb, path.pop_bytes);
 	skb_reset_network_header(skb);
-	if (!nh->nh_labels && !path.dec.bos && !mpls_pop_entropy(skb, &path))
-		goto err;
+	if (!nh->nh_labels && !path.dec.bos) {
+		reason = mpls_pop_entropy(skb, &path);
+		if (reason)
+			goto err;
+	}
 
 	skb_orphan(skb);
 
-	if (skb_warn_if_lro(skb))
+	if (skb_warn_if_lro(skb)) {
+		reason = SKB_DROP_REASON_INVALID_PROTO;
 		goto err;
+	}
 
 	skb_forward_csum(skb);
 
