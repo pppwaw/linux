@@ -184,6 +184,15 @@ struct mpls_route_ext {
 
 #define mpls_route_ext(rt) container_of_const(rt, struct mpls_route_ext, route)
 
+struct mpls_label_stats {
+	atomic64_t packets;
+	atomic64_t bytes;
+	atomic64_t ttl_expired;
+	atomic64_t mtu_exceeded;
+	atomic64_t no_nexthop;
+	atomic64_t drops;
+};
+
 struct mpls_path {
 	struct net *net;
 	const struct mpls_route *rt;
@@ -239,6 +248,45 @@ static inline struct mpls_dev *mpls_dev_get(const struct net *net,
 	return mpls_dereference(net, dev->mpls_ptr);
 }
 
+#define MPLS_NEIGH_TABLE_UNSPEC (NEIGH_LINK_TABLE + 1)
+
+static inline u8 *__mpls_nh_via(struct mpls_route *rt, struct mpls_nh *nh)
+{
+	return (u8 *)nh + rt->rt_via_offset;
+}
+
+static inline const u8 *mpls_nh_via(const struct mpls_route *rt,
+				    const struct mpls_nh *nh)
+{
+	return __mpls_nh_via((struct mpls_route *)rt, (struct mpls_nh *)nh);
+}
+
+static inline unsigned int mpls_nh_weight(const struct mpls_route *rt,
+					  const struct mpls_nh *nh)
+{
+	return mpls_route_ext(rt)->weighted ? nh->nh_reserved1 + 1 : 1;
+}
+
+static inline struct mpls_route __rcu **
+mpls_platform_label_rcu(struct net *net, size_t *platform_labels)
+{
+	struct mpls_route __rcu **platform_label;
+	unsigned int sequence;
+
+	do {
+		sequence = read_seqcount_begin(&net->mpls.platform_label_seq);
+		platform_label = rcu_dereference(net->mpls.platform_label);
+		*platform_labels = net->mpls.platform_labels;
+	} while (read_seqcount_retry(&net->mpls.platform_label_seq, sequence));
+
+	return platform_label;
+}
+
+const struct mpls_nh *mpls_select_multipath(struct mpls_route *rt,
+					    struct sk_buff *skb,
+					    const struct mpls_dev_ext *mdev);
+int mpls_forward(struct sk_buff *skb, struct net_device *dev,
+		 struct packet_type *pt, struct net_device *orig_dev);
 enum skb_drop_reason mpls_forward_xmit(struct sk_buff *skb,
 				       const struct mpls_path *path);
 #if IS_ENABLED(CONFIG_INET)
