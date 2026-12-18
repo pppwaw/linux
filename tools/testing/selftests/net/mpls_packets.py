@@ -114,6 +114,15 @@ def ipv6(size=72, proto=253, src="2001:db8:1::1", tos=0, flow=0):
             socket.inet_pton(socket.AF_INET6, "2001:db8:3::1") + bytes(size - 40))
 
 
+def icmp_out_counts():
+    rows = Path("/proc/net/snmp").read_text().splitlines()
+    names, values = (row.split() for row in rows if row.startswith("Icmp:"))
+    v4 = dict(zip(names, values))
+    v6 = dict(row.split() for row in Path("/proc/net/snmp6").read_text().splitlines())
+    return (int(v4["OutTimeExcds"]), int(v4["OutDestUnreachs"]),
+            int(v6["Icmp6OutTimeExcds"]), int(v6["Icmp6OutPktTooBigs"]))
+
+
 def error(stack, packet, mtu=0):
     send(stack + packet)
     raw = receive(a, IP6 if packet[0] >> 4 == 6 else IP)
@@ -536,6 +545,7 @@ print("UDP GSO quotes, IPv4 fragmentation and learned IPv4/IPv6 PMTU passed")
 
 # A tunneled error gets fresh forwarding TTLs but quotes the original stack.
 MODE.write_text("2")
+before = icmp_out_counts()
 transport = label(201, 64, False, 3) + label(202, 64, False, 3) + label(333, 64, tc=1)
 for packet, ttl, mtu in ((ipv4(), 1, 0), (ipv6(), 1, 0),
                          (ipv4(1400), 4, 1384), (ipv6(1400), 4, 1384)):
@@ -545,7 +555,9 @@ for packet, ttl, mtu in ((ipv4(), 1, 0), (ipv6(), 1, 0),
     check_error(frame[len(transport):], stack, packet, mtu)
 assert receive(a, (IP, IP6), 0.2) is None
 MODE.write_text("1")
-print("LSP return labels and original ICMP quotes passed")
+after = icmp_out_counts()
+assert after == tuple(n + 1 for n in before), (before, after)
+print("LSP return labels, ICMP quotes and per-type counters passed")
 
 for bad in (expired + b"\x45", expired + ipv4()[:30], expired + b"\x60" * 40,
             expired + ipv4(src="0.0.0.0"), expired + ipv4(dst="224.0.0.1"),
